@@ -46,4 +46,45 @@ describe("tokens", () => {
   it("does not treat a percent sign followed by a space and word as a specifier", () => {
     expect(extractTokens("-35% Fall Damage, 50% speed")).toEqual([]);
   });
+
+  it("matches Java positional printf specifiers with flags, width, and precision", () => {
+    expect(extractTokens("%1$.2f %1$+d %2$02d %1$-10s %1$#x").map((t) => t.value)).toEqual([
+      "%1$.2f",
+      "%1$+d",
+      "%2$02d",
+      "%1$-10s",
+      "%1$#x",
+    ]);
+  });
+
+  it("does not treat percent-unit text like 50%OFF or 10%HP as printf specifiers", () => {
+    expect(extractTokens("50%OFF 10%HP 25%off")).toEqual([]);
+    expect(extractTokens("100%% ready %dHP").map((t) => t.value)).toEqual(["%%", "%d"]);
+  });
+
+  it("ignores & inside alphanumeric words while keeping standalone & and § codes", () => {
+    expect(extractTokens("R&D Q&A D&D R&D&D R&D&D&C")).toEqual([]);
+    expect(extractTokens("&aText §aText &lBold").map((t) => t.value)).toEqual(["&a", "§a", "&l"]);
+  });
+
+  it("splits chained Minecraft formatting codes into individual 2-char tokens", () => {
+    expect(tokenizeString("&a&lBold §6&lTitle A§6&lB")).toEqual([
+      { type: "mc-code", value: "&a" },
+      { type: "mc-code", value: "&l" },
+      { type: "text", value: "Bold " },
+      { type: "mc-code", value: "§6" },
+      { type: "mc-code", value: "&l" },
+      { type: "text", value: "Title A" },
+      { type: "mc-code", value: "§6" },
+      { type: "mc-code", value: "&l" },
+      { type: "text", value: "B" },
+    ]);
+  });
+
+  it("tokenizes repeatedly without mutating shared regex state", () => {
+    const first = extractTokens("§a%s").map((t) => t.value);
+    const second = extractTokens("§b%d").map((t) => t.value);
+    expect(first).toEqual(["§a", "%s"]);
+    expect(second).toEqual(["§b", "%d"]);
+  });
 });

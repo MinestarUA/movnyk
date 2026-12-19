@@ -4,14 +4,18 @@ import { CORE_SYNTAX, tokenizeString } from "./tokens";
 const WORD_PATTERN = /\p{L}[\p{L}\p{M}]*(?:['’ʼ-]\p{L}[\p{L}\p{M}]*)*/gu;
 const WORD_PREFIX_PATTERN = /(\p{L}[\p{L}\p{M}]*(?:['’ʼ-]\p{L}[\p{L}\p{M}]*)*)$/u;
 const WORD_CONTINUATION_PATTERN = /^[\p{L}\p{M}'’ʼ-]/u;
+const LETTER_PATTERN = /\p{L}/gu;
 const UKRAINIAN_COLLATOR = new Intl.Collator("uk-UA", { sensitivity: "base" });
 
 const normalizeWord = (word) => word.normalize("NFC").toLocaleLowerCase("uk-UA");
+const isLowerCaseWord = (word) => word === word.toLocaleLowerCase("uk-UA");
 
 // Keyed by syntax, then by row object: edits replace only the changed row, so
 // the rest of the project is not re-tokenized on every keystroke, and toggling
 // an extension never serves words tokenized under the old syntax.
 const wordsBySyntax = new WeakMap();
+// Keyed by word list array so suggestions reuse normalized forms per keystroke.
+const normalizedEntriesByWordList = new WeakMap();
 
 const extractRowWords = (item, syntax) => {
   if (!isTranslatable(item) || !item.translated?.trim()) return [];
@@ -45,13 +49,19 @@ export const buildWordAutocompleteWords = (translations, syntax = CORE_SYNTAX) =
 
   for (const item of translations) {
     for (const { word, normalizedWord } of getRowWords(item, syntax)) {
-      if (!wordsByNormalizedValue.has(normalizedWord)) {
-        wordsByNormalizedValue.set(normalizedWord, word);
+      const existing = wordsByNormalizedValue.get(normalizedWord);
+      if (!existing || (!isLowerCaseWord(existing.word) && isLowerCaseWord(word))) {
+        wordsByNormalizedValue.set(normalizedWord, { word, normalizedWord });
       }
     }
   }
 
-  return [...wordsByNormalizedValue.values()].sort(UKRAINIAN_COLLATOR.compare);
+  const entries = [...wordsByNormalizedValue.values()].sort((a, b) =>
+    UKRAINIAN_COLLATOR.compare(a.word, b.word)
+  );
+  const words = entries.map((entry) => entry.word);
+  normalizedEntriesByWordList.set(words, entries);
+  return words;
 };
 
 export const getWordAutocompleteContext = (value, selectionStart, selectionEnd) => {
@@ -73,8 +83,10 @@ export const getWordAutocompleteContext = (value, selectionStart, selectionEnd) 
 };
 
 // Keeps the typed fragment's capitalization: "Пр" + "привіт" → "Привіт", "ПРИ" → "ПРИВІТ".
+// Requires at least two letters for all-caps so "П'" / "А-" stay title-cased.
 export const matchFragmentCase = (word, fragment) => {
-  if (fragment.length > 1 && fragment === fragment.toLocaleUpperCase("uk-UA")) {
+  const letters = fragment.match(LETTER_PATTERN);
+  if (letters && letters.length >= 2 && fragment === fragment.toLocaleUpperCase("uk-UA")) {
     return word.toLocaleUpperCase("uk-UA");
   }
   const fragmentStartsUpper = fragment.charAt(0) !== fragment.charAt(0).toLocaleLowerCase("uk-UA");
@@ -82,14 +94,25 @@ export const matchFragmentCase = (word, fragment) => {
   return word.charAt(0).toLocaleUpperCase("uk-UA") + word.slice(1);
 };
 
+const getNormalizedEntries = (words) => {
+  let entries = normalizedEntriesByWordList.get(words);
+  if (!entries) {
+    entries = words.map((word) => ({ word, normalizedWord: normalizeWord(word) }));
+    normalizedEntriesByWordList.set(words, entries);
+  }
+  return entries;
+};
+
 export const findWordAutocompleteSuggestions = (words, fragment, limit = 5) => {
   const normalizedFragment = normalizeWord(fragment);
   if (!normalizedFragment) return [];
 
-  return words
-    .filter((word) => {
-      const normalizedWord = normalizeWord(word);
-      return normalizedWord.startsWith(normalizedFragment) && normalizedWord !== normalizedFragment;
-    })
-    .slice(0, limit);
+  const suggestions = [];
+  for (const { word, normalizedWord } of getNormalizedEntries(words)) {
+    if (normalizedWord.startsWith(normalizedFragment) && normalizedWord !== normalizedFragment) {
+      suggestions.push(word);
+      if (suggestions.length >= limit) break;
+    }
+  }
+  return suggestions;
 };

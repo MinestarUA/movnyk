@@ -28,19 +28,41 @@ const buildPattern = (query, { regex, wholeWord }, wordChar) => {
   return wholeWord ? wrapWholeWord(base, query, wordChar, regex) : base;
 };
 
+const MAX_REGEX_CACHE_SIZE = 64;
+const matcherCache = new Map();
+const splitRegexCache = new Map();
+
+const rememberInCache = (cache, key, value) => {
+  if (cache.size >= MAX_REGEX_CACHE_SIZE) {
+    cache.delete(cache.keys().next().value);
+  }
+  cache.set(key, value);
+  return value;
+};
+
 // Unicode word boundaries need \p{...}, which is only legal under the `u` flag —
 // and `u` also rejects legacy-but-valid patterns such as `a{` or `\-`. Compiling
 // those with Unicode boundaries first and falling back to ASCII ones keeps the
 // whole-word toggle from invalidating a regex that already worked without it.
 const buildMatcher = (query, options, baseFlags) => {
+  const cacheKey = `${query}\0${options.regex ? 1 : 0}\0${options.wholeWord ? 1 : 0}\0${baseFlags}`;
+  const cached = matcherCache.get(cacheKey);
+  if (cached) {
+    cached.lastIndex = 0;
+    return cached;
+  }
+  let re;
   if (options.wholeWord) {
     try {
-      return new RegExp(buildPattern(query, options, UNICODE_WORD_CHAR), `${baseFlags}u`);
+      re = new RegExp(buildPattern(query, options, UNICODE_WORD_CHAR), `${baseFlags}u`);
     } catch {
       // Retry below with boundaries that do not require the `u` flag.
     }
   }
-  return new RegExp(buildPattern(query, options, ASCII_WORD_CHAR), baseFlags);
+  if (!re) {
+    re = new RegExp(buildPattern(query, options, ASCII_WORD_CHAR), baseFlags);
+  }
+  return rememberInCache(matcherCache, cacheKey, re);
 };
 
 // Returns { re, error }. Empty query ("" or null) → { re: null, error: null } (match all).
@@ -64,7 +86,10 @@ export const compileQuery = (
 // where e.key is "а"), with an e.key fallback for non-QWERTY Latin layouts
 // like Dvorak.
 export const isFindShortcut = (e) =>
-  (e.ctrlKey || e.metaKey) && (e.code === "KeyF" || e.key.toLowerCase() === "f");
+  (e.ctrlKey || e.metaKey) &&
+  !e.shiftKey &&
+  !e.altKey &&
+  (e.code === "KeyF" || e.key.toLowerCase() === "f");
 
 // True when a keydown event is the "search selection in reference" shortcut
 // (Ctrl/Cmd + D). Same physical-key matching as isFindShortcut.
@@ -116,9 +141,42 @@ export const applyCase = (match, replacement) => {
 // Case operators in a regex replacement, as in sed/Perl: \\U, \\L switch the
 // following text to upper/lower case until \\E; \\u, \\l change one letter.
 // A doubled backslash stays a literal backslash.
-const CASE_OPERATOR = /\\([ULEul\\])/g;
+const HAS_CASE_OPERATOR = /\\[ULEul]/;
+const DOLLAR_TOKEN = /\$([$&`']|\d\d?|<([^>]*)>)/g;
+const REPLACEMENT_TOKEN = /\\([ULEul\\])|\$([$&`']|\d\d?|<([^>]*)>)/g;
 
-const applyCaseOperators = (text) => {
+// A String#replace callback receives (match, ...groups, offset, string[, namedGroups]).
+const replaceArgs = (args) => {
+  const hasNamed = typeof args[args.length - 1] === "object" && args[args.length - 1] !== null;
+  const tail = hasNamed ? 3 : 2;
+  return {
+    match: args[0],
+    groups: args.slice(1, args.length - tail),
+    offset: args[args.length - tail],
+    fullStr: args[args.length - tail + 1],
+    namedGroups: hasNamed ? args[args.length - 1] : undefined,
+  };
+};
+
+const expandDollar = (m, token, groupName, match, groups, offset, fullStr, namedGroups) => {
+  if (token === "$") return "$";
+  if (token === "&") return match;
+  if (token === "`") return fullStr.slice(0, offset);
+  if (token === "'") return fullStr.slice(offset + match.length);
+  // Without named groups `$<name>` is literal; with them an unknown name is empty.
+  if (groupName !== undefined) return namedGroups ? namedGroups[groupName] ?? "" : m;
+  return expandGroupNumber(token, groups) ?? m;
+};
+
+// Expand case operators and $... references in a single pass over the template
+// so backslashes inside captured groups are never re-interpreted as operators.
+const expandReplacement = (args, replacement) => {
+  const { match, groups, offset, fullStr, namedGroups } = replaceArgs(args);
+  if (!HAS_CASE_OPERATOR.test(replacement)) {
+    return replacement.replace(DOLLAR_TOKEN, (m, token, groupName) =>
+      expandDollar(m, token, groupName, match, groups, offset, fullStr, namedGroups)
+    );
+  }
   let mode = null;
   let nextLetter = null;
   let out = "";
@@ -135,46 +193,21 @@ const applyCaseOperators = (text) => {
     }
     out += cased;
   };
-  for (const m of text.matchAll(CASE_OPERATOR)) {
-    emit(text.slice(last, m.index));
+  for (const m of replacement.matchAll(REPLACEMENT_TOKEN)) {
+    emit(replacement.slice(last, m.index));
     last = m.index + m[0].length;
     const op = m[1];
-    if (op === "\\") emit("\\");
-    else if (op === "U" || op === "L") mode = op;
-    else if (op === "E") mode = null;
-    else nextLetter = op;
+    if (op !== undefined) {
+      if (op === "\\") emit("\\");
+      else if (op === "U" || op === "L") mode = op;
+      else if (op === "E") mode = null;
+      else nextLetter = op;
+    } else {
+      emit(expandDollar(m[0], m[2], m[3], match, groups, offset, fullStr, namedGroups));
+    }
   }
-  emit(text.slice(last));
+  emit(replacement.slice(last));
   return out;
-};
-
-const HAS_CASE_OPERATOR = /\\[ULEul]/;
-
-// A String#replace callback receives (match, ...groups, offset, string[, namedGroups]).
-const replaceArgs = (args) => {
-  const hasNamed = typeof args[args.length - 1] === "object" && args[args.length - 1] !== null;
-  const tail = hasNamed ? 3 : 2;
-  return {
-    match: args[0],
-    groups: args.slice(1, args.length - tail),
-    offset: args[args.length - tail],
-    fullStr: args[args.length - tail + 1],
-    namedGroups: hasNamed ? args[args.length - 1] : undefined,
-  };
-};
-
-const expandReplacement = (args, replacement) => {
-  const { match, groups, offset, fullStr, namedGroups } = replaceArgs(args);
-  const expanded = replacement.replace(/\$([$&`']|\d\d?|<([^>]*)>)/g, (m, token, groupName) => {
-    if (token === "$") return "$";
-    if (token === "&") return match;
-    if (token === "`") return fullStr.slice(0, offset);
-    if (token === "'") return fullStr.slice(offset + match.length);
-    // Without named groups `$<name>` is literal; with them an unknown name is empty.
-    if (groupName !== undefined) return namedGroups ? namedGroups[groupName] ?? "" : m;
-    return expandGroupNumber(token, groups) ?? m;
-  });
-  return HAS_CASE_OPERATOR.test(replacement) ? applyCaseOperators(expanded) : expanded;
 };
 
 const compileReplacer = (
@@ -196,12 +229,16 @@ const compileReplacer = (
   return { re, replaceMatch };
 };
 
-const replaceWith = (replacer, text) => text.replace(replacer.re, replacer.replaceMatch);
+const replaceWith = (replacer, text) => {
+  replacer.re.lastIndex = 0;
+  return text.replace(replacer.re, replacer.replaceMatch);
+};
 
 // The result plus where each replacement landed in it: `changes` holds
 // [from, to) in the new text and the source fragment it replaced (from === to
 // for a deletion). Matches the replacement leaves as they were are not changes.
 const previewWith = (replacer, text) => {
+  replacer.re.lastIndex = 0;
   const changes = [];
   let out = "";
   let last = 0;
@@ -240,11 +277,16 @@ export const splitMatches = (text, queryRe) => {
 
   const str = String(text);
   const flags = queryRe.flags.includes("g") ? queryRe.flags : `${queryRe.flags}g`;
-  let re;
-  try {
-    re = new RegExp(queryRe.source, flags);
-  } catch {
-    return [{ text: str, isMatch: false }];
+  const cacheKey = `${queryRe.source}\0${flags}`;
+  let re = splitRegexCache.get(cacheKey);
+  if (re) {
+    re.lastIndex = 0;
+  } else {
+    try {
+      re = rememberInCache(splitRegexCache, cacheKey, new RegExp(queryRe.source, flags));
+    } catch {
+      return [{ text: str, isMatch: false }];
+    }
   }
 
   const chunks = [];
@@ -257,6 +299,7 @@ export const splitMatches = (text, queryRe) => {
         text: str.slice(lastIndex, match.index),
         isMatch: false,
       });
+      lastIndex = match.index;
     }
     const matchedText = match[0];
     if (matchedText.length > 0) {
@@ -266,8 +309,9 @@ export const splitMatches = (text, queryRe) => {
       });
       lastIndex = match.index + matchedText.length;
     } else {
-      // Avoid infinite loop on zero-length matches
-      re.lastIndex++;
+      // Advance by a full code point so surrogate pairs stay intact under /u.
+      const cp = str.codePointAt(re.lastIndex);
+      re.lastIndex += cp !== undefined && cp > 0xffff ? 2 : 1;
     }
   }
 

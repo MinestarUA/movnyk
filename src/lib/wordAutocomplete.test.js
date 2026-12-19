@@ -16,12 +16,12 @@ describe("buildWordAutocompleteWords", () => {
     expect(words).toEqual(["Привіт", "світ"]);
   });
 
-  it("keeps the first spelling of words that differ only in case", () => {
+  it("prefers the lowercase form when seen in the corpus", () => {
     const words = buildWordAutocompleteWords([
-      { original: "A", translated: "Привіт" },
-      { original: "B", translated: "привіт ПРИВІТ" },
+      { original: "A", translated: "Привіт Київ" },
+      { original: "B", translated: "привіт ПРИВІТ КИЇВ" },
     ]);
-    expect(words).toEqual(["Привіт"]);
+    expect(words).toEqual(["Київ", "привіт"]);
   });
 
   it("reflects edited rows, which arrive as new row objects", () => {
@@ -104,5 +104,11 @@ describe("matchFragmentCase", () => {
 
   it("treats a single capital letter as a capitalized fragment, not all caps", () => {
     expect(matchFragmentCase("привіт", "П")).toBe("Привіт");
+  });
+
+  it("requires at least two letters before treating a fragment as all caps", () => {
+    expect(matchFragmentCase("п'ять", "П'")).toBe("П'ять");
+    expect(matchFragmentCase("а-ба-ба", "А-")).toBe("А-ба-ба");
+    expect(matchFragmentCase("п'ять", "П'Я")).toBe("П'ЯТЬ");
   });
 });

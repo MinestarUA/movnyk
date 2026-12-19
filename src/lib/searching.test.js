@@ -278,9 +278,11 @@ describe("isFindShortcut", () => {
     expect(isFindShortcut(ev({ ctrlKey: true, key: "f", code: "KeyY" }))).toBe(true);
   });
 
-  it("rejects other keys and bare F without a modifier", () => {
+  it("rejects other keys, bare F, and Ctrl+Shift+F / Ctrl+Alt+F", () => {
     expect(isFindShortcut(ev({ ctrlKey: true, key: "g", code: "KeyG" }))).toBe(false);
     expect(isFindShortcut(ev({ key: "f", code: "KeyF" }))).toBe(false);
+    expect(isFindShortcut(ev({ ctrlKey: true, shiftKey: true, key: "F", code: "KeyF" }))).toBe(false);
+    expect(isFindShortcut(ev({ ctrlKey: true, altKey: true, key: "f", code: "KeyF" }))).toBe(false);
   });
 });
 
@@ -301,6 +303,17 @@ describe("splitMatches", () => {
       { text: "plain text", isMatch: false },
     ]);
   });
+
+  it("advances zero-length matches across surrogate pairs under the u flag", () => {
+    expect(splitMatches("😀a", new RegExp("", "gu"))).toEqual([
+      { text: "😀", isMatch: false },
+      { text: "a", isMatch: false },
+    ]);
+    expect(splitMatches("😀a", new RegExp("(?=😀)|a", "gu"))).toEqual([
+      { text: "😀", isMatch: false },
+      { text: "a", isMatch: true },
+    ]);
+  });
 });
 
 
@@ -317,6 +330,10 @@ describe("replaceInTranslation case operators", () => {
 
   it("works together with preserve case", () => {
     expect(replaceInTranslation("Foo", "(foo)", "\\U$1", { regex: true, preserveCase: true })).toBe("FOO");
+  });
+
+  it("does not interpret case operator escapes inside captured groups", () => {
+    expect(replaceInTranslation("a\\lb c\\\\d", "(.*)", "\\U$1", { regex: true })).toBe("A\\LB C\\\\D");
   });
 });
 

@@ -133,6 +133,73 @@ describe("qa linter", () => {
   it("leaves longer dot runs alone", () => {
     expect(ids("Hmm....", "Хмм....")).not.toContain("three-dots");
   });
+
+  it("checks token multiplicity and flags extra placeholder and mc-code tokens", () => {
+    expect(ids("%d / %d", "%d")).toContain("missing-token-%d");
+
+    const extraPlaceholder = checkTranslationQA("%s", "%s %s").find((i) => i.id === "extra-token-%s");
+    expect(extraPlaceholder).toBeDefined();
+    expect(extraPlaceholder.fix("%s %s")).toBe("%s ");
+
+    const extraMcCode = checkTranslationQA("§aText", "§a§aТекст").find((i) => i.id === "extra-token-§a");
+    expect(extraMcCode).toBeDefined();
+    expect(extraMcCode.fix("§a§aТекст")).toBe("§aТекст");
+
+    expect(ids("a\\nb", "а\\nб\\n")).not.toContain("extra-token-\\n");
+  });
+
+  it("detects missing extension token even when it is a substring of a placeholder", () => {
+    const malum = getSyntax(["malum"]);
+    expect(checkTranslationQA("$s test", "%1$s тест", malum).some((i) => i.id === "missing-token-$s")).toBe(
+      true
+    );
+  });
+
+  it("keeps double-space, ellipsis, and hyphen-as-dash checks token- and URL-aware", () => {
+    expect(ids("{{  var  }}", "{{  var  }}")).toEqual([]);
+    expect(ids("Hello {{  var  }}", "Привіт {{  var  }}")).not.toContain("double-space");
+    expect(ids("Hello §a world", "Привіт §a світ")).not.toContain("double-space");
+    expect(ids("Hello %s", "Привіт  %s")).toContain("double-space");
+    expect(applyFix("Hello %s", "Привіт  %s", "double-space")).toBe("Привіт %s");
+
+    expect(ids("See https://example.com/a...b", "Див. https://example.com/a...b")).not.toContain(
+      "three-dots"
+    );
+    expect(
+      applyFix(
+        "Wait... https://example.com/a...b",
+        "Зачекайте... https://example.com/a...b",
+        "three-dots"
+      )
+    ).toBe("Зачекайте… https://example.com/a...b");
+
+    expect(applyFix("Wait — %s", "Зачекайте - %s", "hyphen-as-dash")).toBe("Зачекайте — %s");
+  });
+
+  it("skips possessive 's after a placeholder when checking capitalization", () => {
+    expect(ids("%s's Sword", "Меч %s")).toEqual([]);
+    expect(ids("%s's sword", "Меч %s")).toContain("capitalization-should-be-lower");
+    expect(applyFix("%s's Sword", "%s's меч", "capitalization-should-be-upper")).toBe("%s's Меч");
+  });
+
+  it("detects and fixes mismatched leading and trailing whitespace", () => {
+    const leadIssues = checkTranslationQA("  lead", " лід");
+    const leadMismatch = leadIssues.find((i) => i.id === "mismatched-leading-ws");
+    expect(leadMismatch).toBeDefined();
+    expect(leadMismatch.fix(" лід")).toBe("  лід");
+
+    const trailIssues = checkTranslationQA("trail\n", "слід ");
+    const trailMismatch = trailIssues.find((i) => i.id === "mismatched-trailing-ws");
+    expect(trailMismatch).toBeDefined();
+    expect(trailMismatch.fix("слід ")).toBe("слід\n");
+  });
+
+  it("flags Russian Cyrillic letters", () => {
+    const issues = checkTranslationQA("Hello", "Привєт ыэъёЫ");
+    const russian = issues.find((i) => i.id === "russian-chars");
+    expect(russian).toBeDefined();
+    expect(russian.severity).toBe("warning");
+  });
 });
 
 

@@ -1,7 +1,7 @@
-// Matches a physical key (e.code) so shortcuts work on non-Latin layouts, with
-// e.key and legacy keyCode fallbacks for other layouts.
+// Matches a physical key (e.code) when present so Dvorak/Colemak layouts don't
+// collide with e.key; falls back to e.key and legacy keyCode when e.code is empty.
 export const matchesKey = (e, code, latinChar, ukChar, keyCode) => {
-  if (e.code === code) return true;
+  if (e.code) return e.code === code;
   if (typeof e.key === "string") {
     const lower = e.key.toLowerCase();
     if (lower === latinChar || lower === ukChar) return true;

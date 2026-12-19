@@ -186,4 +186,25 @@ describe("applyCaseShortcut", () => {
       changed: false,
     });
   });
+
+  it("never alters partial selections inside formatting tokens or placeholders", () => {
+    expect(applyCaseShortcut("%1$s hello", 2, 4, "upper")).toEqual({
+      value: "%1$s hello",
+      selectionStart: 2,
+      selectionEnd: 4,
+      changed: false,
+    });
+    expect(applyCaseShortcut("{player} won", 1, 7, "upper")).toEqual({
+      value: "{player} won",
+      selectionStart: 1,
+      selectionEnd: 7,
+      changed: false,
+    });
+    expect(applyCaseShortcut("%1$s hello", 2, 10, "upper")).toEqual({
+      value: "%1$s HELLO",
+      selectionStart: 2,
+      selectionEnd: 10,
+      changed: true,
+    });
+  });
 });

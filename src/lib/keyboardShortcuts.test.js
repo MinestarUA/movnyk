@@ -16,6 +16,7 @@ describe("isQaShortcut", () => {
   it.each([
     ["latin Q", { code: "KeyQ", key: "q", keyCode: 81 }],
     ["Ukrainian й on the same key", { code: "KeyQ", key: "й", keyCode: 81 }],
+    ["Ukrainian й when e.code is empty", { code: "", key: "й", keyCode: 0 }],
   ])("matches Alt+%s", (_, overrides) => {
     expect(isQaShortcut(keyEvent({ ...overrides, altKey: true }))).toBe(true);
   });
@@ -24,6 +25,7 @@ describe("isQaShortcut", () => {
     ["without Alt", { altKey: false }],
     ["with Ctrl", { altKey: true, ctrlKey: true }],
     ["with Shift", { altKey: true, shiftKey: true }],
+    ["when a different physical e.code produces q (Dvorak/Colemak)", { code: "KeyX", key: "q", keyCode: 81, altKey: true }],
   ])("ignores Q %s", (_, overrides) => {
     expect(isQaShortcut(keyEvent({ code: "KeyQ", key: "q", keyCode: 81, ...overrides }))).toBe(false);
   });

@@ -6,16 +6,21 @@
 // ./syntaxExtensions; a compiled "syntax" is the core grammar plus the active ones.
 
 // Core alternatives:
-// 1. Minecraft color/format code: §[0-9a-fk-orA-FK-OR] or &[0-9a-fk-orA-FK-OR]
+// 1. Minecraft color/format code chains: §[0-9a-fk-orA-FK-OR] or &[0-9a-fk-orA-FK-OR]
+//    (ignoring & inside alphanumeric words like R&D, Q&A, D&D, R&D&D while
+//    keeping chained codes like &a&lBold and §6&lTitle split into 2-char tokens)
 // 2. Escape sequences: \n, \r, \t, \\, \"
-// 3. Positional printf specifiers: %1$s, %2$d, etc.
-// 4. Standard printf specifiers: %s, %d, %f, %.2f, %10s, etc. The space flag
-//    is omitted: "35% Fall" would otherwise read "% F" as a specifier.
-// 5. Named/indexed braces: {0}, {1}, {name}, {{name}}
-// 6. Percent variables: %variable%, %(key)s
-// 7. Bracketed placeholders: <player>, [count]
+// 3. Positional printf specifiers: %1$s, %1$.2f, %1$+d, %2$02d, etc.
+// 4. Literal percent: %%
+// 5. Standard printf specifiers: %s, %d, %f, %.2f, %10s, etc. The space flag
+//    and digit-prefixed % are omitted so "35% Fall", "50%OFF", "10%HP" stay text.
+// 6. Named/indexed braces: {0}, {1}, {name}, {{name}}
+// 7. Percent variables: %variable%, %(key)s
+// 8. Bracketed placeholders: <player>, [count]
+const MC_CODE_CHAIN = /^(?:(?:§|&)[0-9a-fk-orA-FK-OR])+$/;
+
 const CORE_PATTERN =
-  /(?:(?:§|&)[0-9a-fk-orA-FK-OR])|(?:\\[nrt\\"])|(?:%[0-9]+\$[a-zA-Z])|(?:%[-+0#]*\d*(?:\.\d+)?[a-zA-Z%])|(?:\{\{\s*[\w.-]+\s*\}\})|(?:\{[\w.-]+\})|(?:%\([\w.-]+\)[a-zA-Z])|(?:%[\w.-]+%)|(?:<[\w.-]+>)|(?:\[[\w.-]+\])/
+  /(?:§[0-9a-fk-orA-FK-OR](?:(?:§|&)[0-9a-fk-orA-FK-OR])*)|(?:(?<![A-Za-z0-9])&[0-9a-fk-orA-FK-OR](?:(?:§|&)[0-9a-fk-orA-FK-OR])*)|(?:\\[nrt\\"])|(?:%[0-9]+\$[-+0#,]*\d*(?:\.\d+)?[sdfFeEgGxXoaAbBhHcCn])|(?:%%)|(?:(?<!\d)%[-+0#,]*\d*(?:\.\d+)?[sdfFeEgGxXoaAbBhHcCn])|(?:\{\{\s*[\w.-]+\s*\}\})|(?:\{[\w.-]+\})|(?:%\([\w.-]+\)[a-zA-Z])|(?:%[\w.-]+%)|(?:<[\w.-]+>)|(?:\[[\w.-]+\])/
     .source;
 
 export const classifyToken = (token) => {
@@ -59,13 +64,19 @@ export const tokenizeString = (text, syntax = CORE_SYNTAX) => {
   const str = String(text);
   const result = [];
   let lastIndex = 0;
-  const regex = new RegExp(syntax.regex);
 
-  for (const match of str.matchAll(regex)) {
+  for (const match of str.matchAll(syntax.regex)) {
     if (match.index > lastIndex) {
       result.push({ type: "text", value: str.slice(lastIndex, match.index) });
     }
-    result.push(tokenOf(match, syntax));
+    const token = tokenOf(match, syntax);
+    if (token.type !== "syntax-code" && token.value.length > 2 && MC_CODE_CHAIN.test(token.value)) {
+      for (let i = 0; i < token.value.length; i += 2) {
+        result.push({ type: "mc-code", value: token.value.slice(i, i + 2) });
+      }
+    } else {
+      result.push(token);
+    }
     lastIndex = match.index + match[0].length;
   }
 

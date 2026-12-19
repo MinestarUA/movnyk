@@ -119,11 +119,46 @@ export const applyCaseShortcut = (text, selectionStart, selectionEnd, action, sy
     };
   }
 
-  const target = str.slice(start, end);
-  const transformed = transformCase(target, action, syntax);
-  const value = str.slice(0, start) + transformed + str.slice(end);
-  const nextEndBound = start + transformed.length;
+  // Tokenize the full string and intersect with [start, end) so partial
+  // selections inside tokens (like "$s" in "%1$s") are never altered.
+  let offset = 0;
+  let delta = 0;
+  let capitalizedFirst = false;
+  const value = tokenizeString(str, syntax)
+    .map((seg) => {
+      const segStart = offset;
+      const segEnd = segStart + seg.value.length;
+      offset = segEnd;
+      if (seg.type !== "text" || segEnd <= start || segStart >= end) {
+        return seg.value;
+      }
+      const overlapStart = Math.max(start, segStart) - segStart;
+      const overlapEnd = Math.min(end, segEnd) - segStart;
+      const before = seg.value.slice(0, overlapStart);
+      const middle = seg.value.slice(overlapStart, overlapEnd);
+      const after = seg.value.slice(overlapEnd);
 
+      let transformed = middle;
+      if (action === "lower") {
+        transformed = middle.toLowerCase();
+      } else if (action === "upper") {
+        transformed = middle.toUpperCase();
+      } else if (action === "sentence") {
+        const lower = middle.toLowerCase();
+        transformed = capitalizedFirst
+          ? lower
+          : lower.replace(/\p{L}/u, (ch) => {
+              capitalizedFirst = true;
+              return ch.toUpperCase();
+            });
+      }
+
+      delta += transformed.length - middle.length;
+      return before + transformed + after;
+    })
+    .join("");
+
+  const nextEndBound = end + delta;
   const nextStart = collapsed ? Math.min(startSel, nextEndBound) : start;
   const nextEnd = collapsed ? nextStart : nextEndBound;
 

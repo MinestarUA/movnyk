@@ -1,18 +1,130 @@
 // Quality Assurance (QA) linter for Minecraft mod translations.
-// Detects punctuation, whitespace, capitalization, missing variable/formatting tokens,
-// typography slips and mixed-script typos (Latin letters inside Ukrainian words).
+// Detects punctuation, whitespace, capitalization, missing/extra variable and formatting tokens,
+// typography slips, Russian Cyrillic letters, and mixed-script typos (Latin letters inside Ukrainian words).
 // Issues that have an unambiguous correction carry `fix(translated) => string`.
 
-import { CORE_SYNTAX, extractTokens, tokenizeString } from "./tokens";
+import { CORE_SYNTAX, tokenizeString } from "./tokens";
+
+const TRAILING_PUNCT = /(\.{3}|…|[.!?:;])$/;
+const LEAD_WS = /^\s+/;
+const TRAIL_WS = /\s+$/;
+const FIRST_LETTER = /\p{L}/u;
+const POSSESSIVE_SUFFIX = /^['’ʼ]s(?![\p{L}\p{N}])/u;
+const INNER_DOUBLE_SPACE = /(?<=\S) {2,}(?=\S)/g;
+const LEADING_DOUBLE_SPACE = /^ {2,}/;
+const TRAILING_DOUBLE_SPACE = / {2,}$/;
+// Exactly three dots; longer runs are left alone as deliberate.
+const THREE_DOTS = /(?<!\.)\.{3}(?!\.)/g;
+const THREE_DOTS_TEST = /(?<!\.)\.{3}(?!\.)/;
+const HYPHEN_AS_DASH = /(?<=\s)-(?=\s)/g;
+const HYPHEN_AS_DASH_TEST = /(?<=\s)-(?=\s)/;
+const URL_PATTERN = /https?:\/\/\S+/g;
+const WORD_SPLIT = /[^\p{L}]+/u;
+const HAS_CYRILLIC = /[\u0400-\u04FF]/;
+const HAS_LATIN = /[a-zA-Z]/;
+const RUSSIAN_CHARS = /[ыэъёЫЭЪЁ]/g;
+
+// Typographic characters outside plain ASCII that translators tend to lose.
+// Quotes and apostrophes are excluded: Ukrainian typography legitimately swaps
+// “” for «» and uses ʼ. Format characters (zero-width etc.) are invisible.
+const SPECIAL_CHAR = /[^\p{L}\p{N}\p{M}\p{Cf}\s\x20-\x7E]/gu;
+const IGNORED_CHARS = new Set(["“", "”", "‘", "’", "„", "«", "»", "‹", "›", "ʼ"]);
+// Dashes are interchangeable between languages (en dash ↔ em dash).
+const DASHES = ["–", "—", "−"];
 
 // Tokens are blanked out with same-length spaces so that "§aТекст" or "%sшт"
 // are not read as words, while character indices stay aligned with the input.
-const blankTokens = (text, syntax) =>
-  tokenizeString(text, syntax)
-    .map((part) => (part.type === "text" ? part.value : " ".repeat(part.value.length)))
-    .join("");
+const blankTokens = (parts) =>
+  parts.map((part) => (part.type === "text" ? part.value : " ".repeat(part.value.length))).join("");
 
-const TRAILING_PUNCT = /(\.{3}|…|[.!?:;])$/;
+// Like blankTokens, but also blanks possessive "'s" right after a placeholder or
+// extension token (e.g. "%s's Sword") so the next word governs capitalization.
+const blankForCapitalization = (parts) => {
+  let result = "";
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part.type === "text") {
+      const prev = parts[i - 1];
+      const afterNounToken = prev && (prev.type === "placeholder" || prev.type === "syntax-code");
+      if (afterNounToken) {
+        const possessive = part.value.match(POSSESSIVE_SUFFIX);
+        if (possessive) {
+          result += " ".repeat(possessive[0].length) + part.value.slice(possessive[0].length);
+          continue;
+        }
+      }
+      result += part.value;
+    } else {
+      result += " ".repeat(part.value.length);
+    }
+  }
+  return result;
+};
+
+// Splits plain text segments further into plain text and URLs so typography
+// checks and auto-fixes never alter URLs or tokens.
+const splitTextAndUrls = (parts) => {
+  const result = [];
+  for (const part of parts) {
+    if (part.type !== "text") {
+      result.push(part);
+      continue;
+    }
+    let lastIndex = 0;
+    for (const match of part.value.matchAll(URL_PATTERN)) {
+      if (match.index > lastIndex) {
+        result.push({ type: "text", value: part.value.slice(lastIndex, match.index) });
+      }
+      result.push({ type: "url", value: match[0] });
+      lastIndex = match.index + match[0].length;
+    }
+    if (lastIndex < part.value.length) {
+      result.push({ type: "text", value: part.value.slice(lastIndex) });
+    }
+  }
+  return result;
+};
+
+const isVisibleNeighbor = (part) =>
+  Boolean(part && (part.type === "url" || part.type === "placeholder" || part.type === "syntax-code"));
+
+const collapseDoubleSpaceChunk = (value, prevVis, nextVis) => {
+  let next = value.replace(INNER_DOUBLE_SPACE, " ");
+  if (prevVis && LEADING_DOUBLE_SPACE.test(next) && (nextVis || /\S/.test(next))) {
+    next = next.replace(LEADING_DOUBLE_SPACE, " ");
+  }
+  if (nextVis && TRAILING_DOUBLE_SPACE.test(next) && (prevVis || /\S/.test(next))) {
+    next = next.replace(TRAILING_DOUBLE_SPACE, " ");
+  }
+  return next;
+};
+
+const hasInnerDoubleSpace = (parts) =>
+  parts.some(
+    (part, i) =>
+      part.type === "text" &&
+      collapseDoubleSpaceChunk(part.value, isVisibleNeighbor(parts[i - 1]), isVisibleNeighbor(parts[i + 1])) !==
+        part.value
+  );
+
+const fixInnerDoubleSpace = (value, syntax) => {
+  const parts = splitTextAndUrls(tokenizeString(value, syntax));
+  return parts
+    .map((part, i) =>
+      part.type === "text"
+        ? collapseDoubleSpaceChunk(part.value, isVisibleNeighbor(parts[i - 1]), isVisibleNeighbor(parts[i + 1]))
+        : part.value
+    )
+    .join("");
+};
+
+const hasInPlainText = (parts, testRegex) =>
+  parts.some((part) => part.type === "text" && testRegex.test(part.value));
+
+const replaceInPlainText = (value, syntax, regex, replacement) =>
+  splitTextAndUrls(tokenizeString(value, syntax))
+    .map((part) => (part.type === "text" ? part.value.replace(regex, replacement) : part.value))
+    .join("");
 
 // Splits "Text!  " into { body: "Text", punct: "!" }. Callers pass token-blanked
 // text, so a trailing "§r" or "%s" counts as trailing whitespace.
@@ -24,7 +136,7 @@ const splitTrailing = (text) => {
 
 // Replaces the trailing mark while keeping trailing tokens and whitespace.
 const withTrailingPunct = (punct, syntax) => (value) => {
-  const { body, punct: current } = splitTrailing(blankTokens(value, syntax));
+  const { body, punct: current } = splitTrailing(blankTokens(tokenizeString(value, syntax)));
   return value.slice(0, body.length) + punct + value.slice(body.length + current.length);
 };
 
@@ -33,32 +145,13 @@ const normalizeEllipsis = (punct) => (punct === "..." ? "…" : punct);
 const isUpper = (ch) => ch.toUpperCase() === ch && ch.toLowerCase() !== ch;
 
 const flipFirstLetter = (value, syntax) => {
-  const first = blankTokens(value, syntax).match(/\p{L}/u);
+  const first = blankForCapitalization(tokenizeString(value, syntax)).match(FIRST_LETTER);
   if (!first) return value;
   // Match is a full code point, which can be two UTF-16 units (astral letters).
   const ch = first[0];
   const flipped = isUpper(ch) ? ch.toLowerCase() : ch.toUpperCase();
   return value.slice(0, first.index) + flipped + value.slice(first.index + ch.length);
 };
-
-const INNER_DOUBLE_SPACE = /(?<=\S) {2,}(?=\S)/g;
-const hasInnerDoubleSpace = (text) => new RegExp(INNER_DOUBLE_SPACE.source).test(text);
-
-// Exactly three dots; longer runs are left alone as deliberate.
-const THREE_DOTS = /(?<!\.)\.{3}(?!\.)/g;
-const hasThreeDots = (text) => new RegExp(THREE_DOTS.source).test(text);
-
-const HYPHEN_AS_DASH = /(?<=\s)-(?=\s)/g;
-
-const hasHyphenAsDash = (text) => new RegExp(HYPHEN_AS_DASH.source).test(text);
-
-// Typographic characters outside plain ASCII that translators tend to lose.
-// Quotes and apostrophes are excluded: Ukrainian typography legitimately swaps
-// “” for «» and uses ʼ. Format characters (zero-width etc.) are invisible.
-const SPECIAL_CHAR = /[^\p{L}\p{N}\p{M}\p{Cf}\s\x20-\x7E]/gu;
-const IGNORED_CHARS = new Set(["“", "”", "‘", "’", "„", "«", "»", "‹", "›", "ʼ"]);
-// Dashes are interchangeable between languages (en dash ↔ em dash).
-const DASHES = ["–", "—", "−"];
 
 const specialCharsOf = (text) => {
   const found = new Set(text.match(SPECIAL_CHAR) || []);
@@ -71,28 +164,30 @@ const containsSpecialChar = (text, ch) => {
   return text.includes(ch);
 };
 
-// Counts each extension token, keyed by its value. Every syntax-code token
-// belongs to an active extension, so `syntax.byId` resolves it.
-const countSyntaxCodes = (text, syntax) => {
+// Counts each non-text token, keyed by its value.
+const countTokens = (parts, syntax) => {
   const counts = new Map();
-  for (const part of tokenizeString(text, syntax)) {
-    if (part.type === "syntax-code") {
-      const entry = counts.get(part.value) ?? { count: 0, extension: syntax.byId[part.syntax] };
-      entry.count += 1;
-      counts.set(part.value, entry);
-    }
+  for (const part of parts) {
+    if (part.type === "text") continue;
+    const entry = counts.get(part.value) ?? {
+      count: 0,
+      type: part.type,
+      extension: part.type === "syntax-code" ? syntax.byId[part.syntax] : null,
+    };
+    entry.count += 1;
+    counts.set(part.value, entry);
   }
   return counts;
 };
 
-// Drops the last `count` tokens equal to `code`, so the leading ones (which
-// usually mirror the original's order) are kept. Works on tokens rather than
-// raw text: "_" or "$s" also occur inside words and "%1$s".
-const removeLastTokens = (value, code, count, syntax) => {
+// Drops the last `count` tokens equal to `code` and `type`, so the leading ones
+// (which usually mirror the original's order) are kept. Works on tokens rather
+// than raw text: "_" or "$s" also occur inside words and "%1$s".
+const removeLastTokens = (value, code, count, syntax, type) => {
   const parts = tokenizeString(value, syntax);
   let left = count;
   for (let i = parts.length - 1; i >= 0 && left > 0; i -= 1) {
-    if (parts[i].type === "syntax-code" && parts[i].value === code) {
+    if (parts[i].type === type && parts[i].value === code) {
       parts.splice(i, 1);
       left -= 1;
     }
@@ -100,29 +195,74 @@ const removeLastTokens = (value, code, count, syntax) => {
   return parts.map((part) => part.value).join("");
 };
 
-const syntaxCodeIssues = (origStr, transStr, syntax) => {
+const tokenCountIssues = (origParts, transParts, syntax) => {
   const issues = [];
-  const origCounts = countSyntaxCodes(origStr, syntax);
-  const transCounts = countSyntaxCodes(transStr, syntax);
-  for (const [code, { count, extension }] of transCounts) {
+  const origCounts = countTokens(origParts, syntax);
+  const transCounts = countTokens(transParts, syntax);
+
+  for (const [value, { count, type, extension }] of origCounts) {
+    const transCount = transCounts.get(value)?.count ?? 0;
+    const missing = count - transCount;
+    if (missing <= 0) continue;
+    // Paired toggle markers emit toggle-count-* below; avoid a second warning
+    // when some occurrences are still present.
+    if (type === "syntax-code" && extension.toggles?.[value] && transCount > 0) continue;
+    issues.push({
+      id: `missing-token-${value}`,
+      message:
+        missing === 1
+          ? `Пропущено елемент форматування: ${value}`
+          : `Пропущено елемент форматування: ${value} (×${missing})`,
+      severity: "warning",
+      token: value,
+    });
+  }
+
+  for (const [code, { count, type, extension }] of transCounts) {
     const extra = count - (origCounts.get(code)?.count ?? 0);
-    if (extra > 0 && !extension.toggles?.[code]) {
+    if (extra <= 0) continue;
+    if (type === "syntax-code") {
+      if (!extension.toggles?.[code]) {
+        issues.push({
+          id: `extra-token-${code}`,
+          message:
+            extra === 1
+              ? `Зайвий код ${extension.label}: ${code}`
+              : `Зайвий код ${extension.label}: ${code} (×${extra})`,
+          severity: "warning",
+          fix: (value) => removeLastTokens(value, code, extra, syntax, "syntax-code"),
+        });
+      }
+    } else if (type === "mc-code") {
       issues.push({
         id: `extra-token-${code}`,
         message:
           extra === 1
-            ? `Зайвий код ${extension.label}: ${code}`
-            : `Зайвий код ${extension.label}: ${code} (×${extra})`,
+            ? `Зайвий код форматування: ${code}`
+            : `Зайвий код форматування: ${code} (×${extra})`,
         severity: "warning",
-        fix: (value) => removeLastTokens(value, code, extra, syntax),
+        token: code,
+        fix: (value) => removeLastTokens(value, code, extra, syntax, "mc-code"),
+      });
+    } else if (type === "placeholder") {
+      issues.push({
+        id: `extra-token-${code}`,
+        message:
+          extra === 1
+            ? `Зайвий заповнювач: ${code}`
+            : `Зайвий заповнювач: ${code} (×${extra})`,
+        severity: "warning",
+        token: code,
+        fix: (value) => removeLastTokens(value, code, extra, syntax, "placeholder"),
       });
     }
   }
+
   // An unpaired toggle marker restyles the rest of the string in game, so
   // missing ones matter as much as extra ones.
   const toggles = new Map(
     [...origCounts, ...transCounts]
-      .filter(([code, { extension }]) => extension.toggles?.[code])
+      .filter(([code, { type, extension }]) => type === "syntax-code" && extension.toggles?.[code])
       .map(([code, { extension }]) => [code, extension])
   );
   for (const [code, extension] of toggles) {
@@ -134,6 +274,7 @@ const syntaxCodeIssues = (origStr, transStr, syntax) => {
       });
     }
   }
+
   return issues;
 };
 
@@ -145,12 +286,16 @@ export const checkTranslationQA = (original, translated, syntax = CORE_SYNTAX, k
   const issues = [];
   const origStr = String(original);
   const transStr = String(translated);
-  const origText = blankTokens(origStr, syntax);
-  const transText = blankTokens(transStr, syntax);
+  const origParts = tokenizeString(origStr, syntax);
+  const transParts = tokenizeString(transStr, syntax);
+  const origText = blankTokens(origParts);
+  const transText = blankTokens(transParts);
+  const origPlainParts = splitTextAndUrls(origParts);
+  const transPlainParts = splitTextAndUrls(transParts);
 
   // 1. Whitespace mismatch
-  const origLeadWs = (origStr.match(/^\s+/) || [""])[0];
-  const transLeadWs = (transStr.match(/^\s+/) || [""])[0];
+  const origLeadWs = (origStr.match(LEAD_WS) || [""])[0];
+  const transLeadWs = (transStr.match(LEAD_WS) || [""])[0];
   if (origLeadWs && !transLeadWs) {
     issues.push({
       id: "missing-leading-ws",
@@ -165,10 +310,17 @@ export const checkTranslationQA = (original, translated, syntax = CORE_SYNTAX, k
       severity: "warning",
       fix: (value) => value.trimStart(),
     });
+  } else if (origLeadWs !== transLeadWs) {
+    issues.push({
+      id: "mismatched-leading-ws",
+      message: "Пробіли на початку не збігаються з оригіналом",
+      severity: "warning",
+      fix: (value) => origLeadWs + value.trimStart(),
+    });
   }
 
-  const origTrailWs = (origStr.match(/\s+$/) || [""])[0];
-  const transTrailWs = (transStr.match(/\s+$/) || [""])[0];
+  const origTrailWs = (origStr.match(TRAIL_WS) || [""])[0];
+  const transTrailWs = (transStr.match(TRAIL_WS) || [""])[0];
   if (origTrailWs && !transTrailWs) {
     issues.push({
       id: "missing-trailing-ws",
@@ -183,15 +335,22 @@ export const checkTranslationQA = (original, translated, syntax = CORE_SYNTAX, k
       severity: "warning",
       fix: (value) => value.trimEnd(),
     });
+  } else if (origTrailWs !== transTrailWs) {
+    issues.push({
+      id: "mismatched-trailing-ws",
+      message: "Пробіли або перенесення рядка в кінці не збігаються з оригіналом",
+      severity: "warning",
+      fix: (value) => value.trimEnd() + origTrailWs,
+    });
   }
 
-  // 2. Double spaces inside the text
-  if (hasInnerDoubleSpace(transStr) && !hasInnerDoubleSpace(origStr)) {
+  // 2. Double spaces inside the text (outside tokens and URLs)
+  if (hasInnerDoubleSpace(transPlainParts) && !hasInnerDoubleSpace(origPlainParts)) {
     issues.push({
       id: "double-space",
       message: "Подвійний пробіл",
       severity: "warning",
-      fix: (value) => value.replace(INNER_DOUBLE_SPACE, " "),
+      fix: (value) => fixInnerDoubleSpace(value, syntax),
     });
   }
 
@@ -222,9 +381,9 @@ export const checkTranslationQA = (original, translated, syntax = CORE_SYNTAX, k
     });
   }
 
-  // 4. Capitalization of first letter
-  const origFirst = origText.match(/\p{L}/u);
-  const transFirst = transText.match(/\p{L}/u);
+  // 4. Capitalization of first letter (skipping possessive "'s" after a token)
+  const origFirst = blankForCapitalization(origParts).match(FIRST_LETTER);
+  const transFirst = blankForCapitalization(transParts).match(FIRST_LETTER);
 
   if (origFirst && transFirst) {
     const origIsUpper = isUpper(origFirst[0]);
@@ -247,24 +406,12 @@ export const checkTranslationQA = (original, translated, syntax = CORE_SYNTAX, k
     }
   }
 
-  // 5. Missing tokens, Minecraft formatting codes, or placeholders
-  const origTokens = extractTokens(origStr, syntax);
-  for (const token of origTokens) {
-    if (!transStr.includes(token.value)) {
-      issues.push({
-        id: `missing-token-${token.value}`,
-        message: `Пропущено елемент форматування: ${token.value}`,
-        severity: "warning",
-        token: token.value,
-      });
-    }
-  }
-
-  // 5b. Extension codes added or, for paired markers, unbalanced
-  issues.push(...syntaxCodeIssues(origStr, transStr, syntax));
+  // 5. Missing/extra tokens, multiplicity, and unbalanced extension toggles
+  issues.push(...tokenCountIssues(origParts, transParts, syntax));
   issues.push(...syntax.extensions.flatMap((extension) => extension.checks?.(origStr, transStr, key) ?? []));
 
   // 6. Special characters from the original missing in the translation
+  const hasTransHyphenAsDash = hasInPlainText(transPlainParts, HYPHEN_AS_DASH_TEST);
   for (const ch of specialCharsOf(origText)) {
     if (!containsSpecialChar(transText, ch)) {
       const issue = {
@@ -273,49 +420,55 @@ export const checkTranslationQA = (original, translated, syntax = CORE_SYNTAX, k
         severity: "info",
       };
       // The translator most likely typed a hyphen where the original has a dash.
-      if (DASHES.includes(ch) && hasHyphenAsDash(transText)) {
-        issue.fix = (value) => value.replace(HYPHEN_AS_DASH, "—");
+      if (DASHES.includes(ch) && hasTransHyphenAsDash) {
+        issue.fix = (value) => replaceInPlainText(value, syntax, HYPHEN_AS_DASH, "—");
       }
       issues.push(issue);
     }
   }
 
-  // 7. Three dots instead of the ellipsis character
-  if (hasThreeDots(transStr)) {
+  // 7. Three dots instead of the ellipsis character (outside tokens and URLs)
+  if (hasInPlainText(transPlainParts, THREE_DOTS_TEST)) {
     issues.push({
       id: "three-dots",
       message: "Три крапки замість «…»",
       severity: "info",
-      fix: (value) => value.replace(THREE_DOTS, "…"),
+      fix: (value) => replaceInPlainText(value, syntax, THREE_DOTS, "…"),
     });
   }
 
   // 7b. Hyphen-minus used as a sentence dash, unless the original uses it too
-  if (hasHyphenAsDash(transText) && !hasHyphenAsDash(origText)) {
+  if (hasTransHyphenAsDash && !hasInPlainText(origPlainParts, HYPHEN_AS_DASH_TEST)) {
     issues.push({
       id: "hyphen-as-dash",
       message: "Замініть дефіс на довге тире «—»",
       severity: "info",
-      fix: (value) => value.replace(HYPHEN_AS_DASH, "—"),
+      fix: (value) => replaceInPlainText(value, syntax, HYPHEN_AS_DASH, "—"),
     });
   }
 
   // 8. Mixed Latin / Cyrillic script typos in words. Any non-letter (hyphen,
   // digit, symbol) ends a word, so deliberate compounds like "RF-енергія" pass.
-  const words = transText.split(/[^\p{L}]+/u);
+  const words = transText.split(WORD_SPLIT);
   for (const word of words) {
-    if (word.length >= 2) {
-      const hasCyrillic = /[\u0400-\u04FF]/.test(word);
-      const hasLatin = /[a-zA-Z]/.test(word);
-      if (hasCyrillic && hasLatin) {
-        issues.push({
-          id: `mixed-scripts-${word}`,
-          message: `Змішано латиницю та кирилицю у слові «${word}»`,
-          severity: "warning",
-        });
-        break; // Show once per string to avoid flooding
-      }
+    if (word.length >= 2 && HAS_CYRILLIC.test(word) && HAS_LATIN.test(word)) {
+      issues.push({
+        id: `mixed-scripts-${word}`,
+        message: `Змішано латиницю та кирилицю у слові «${word}»`,
+        severity: "warning",
+      });
+      break; // Show once per string to avoid flooding
     }
+  }
+
+  // 9. Russian Cyrillic characters in Ukrainian translations
+  const russianChars = [...new Set(transText.match(RUSSIAN_CHARS) || [])];
+  if (russianChars.length > 0) {
+    issues.push({
+      id: "russian-chars",
+      message: `Російські літери в тексті: ${russianChars.join(", ")}`,
+      severity: "warning",
+    });
   }
 
   return issues;
