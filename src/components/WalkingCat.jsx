@@ -57,8 +57,6 @@ export default function WalkingCat({
         alignItems: "flex-end",
       }}
     >
-      <style>{catKeyframes}</style>
-
       {/* Ground line = the track the cat walks on */}
       <div
         style={{
@@ -153,19 +151,3 @@ function CatSvg({ pose, palette }) {
     </svg>
   );
 }
-
-const catKeyframes = `
-@keyframes cat-hop { 0%,100% { transform: translateY(0); } 40% { transform: translateY(-4px); } }
-@keyframes cat-bounce { 0%,100% { transform: translateY(0); } 30% { transform: translateY(-5px); } 60% { transform: translateY(-1px); } }
-@keyframes leg-swing-a { 0%,100% { transform: rotate(14deg); } 50% { transform: rotate(-14deg); } }
-@keyframes leg-swing-b { 0%,100% { transform: rotate(-14deg); } 50% { transform: rotate(14deg); } }
-.cat--hop { animation: cat-hop 0.42s ease; }
-.cat--happy { animation: cat-bounce 0.5s ease; }
-.cat--walk .leg-a { animation: leg-swing-a 0.21s linear 2; transform-origin: top; transform-box: fill-box; }
-.cat--walk .leg-b { animation: leg-swing-b 0.21s linear 2; transform-origin: top; transform-box: fill-box; }
-@media (prefers-reduced-motion: reduce) {
-  .cat { transition: none !important; }
-  .cat--hop, .cat--happy { animation: none !important; }
-  .cat--walk .leg-a, .cat--walk .leg-b { animation: none !important; }
-}
-`;

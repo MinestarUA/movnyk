@@ -107,6 +107,9 @@ const App = () => {
     const changedCount = stats.changed + stats.renamed + stats.added + stats.removed;
     if (existing && changedCount > 0) toast(describeOriginalUpdate(stats), "success");
     setSession({ id, name, pack, books: sessionBooks.map(({ root, name }) => ({ root, name })) });
+    setJar(null);
+    setLangFiles([]);
+    setPackExport(null);
     setBookSources(sessionBooks.length > 0 ? bookFiles : null);
     if (sessionBooks.length > 0) {
       saveBookSources(id, bookFiles).then((saved) => {
@@ -150,6 +153,9 @@ const App = () => {
       pack: saved.pack ?? defaultPack(saved.name, keys),
       books: saved.books ?? [],
     });
+    setJar(null);
+    setLangFiles([]);
+    setPackExport(null);
     setBookSources(null);
     setInitialTranslations(saved.translations);
     setInitialRemovedRows([]);
@@ -164,7 +170,15 @@ const App = () => {
   };
 
   const handleHome = () => {
+    openRequestRef.current += 1;
     setSessions(loadSessions());
+    setSession(null);
+    setJar(null);
+    setLangFiles([]);
+    setBookSources(null);
+    setPackExport(null);
+    setInitialTranslations(null);
+    setInitialRemovedRows([]);
     setScreen("welcome");
   };
 
@@ -236,6 +250,7 @@ const App = () => {
   };
 
   const handleLangSelect = async (langFile) => {
+    if (!langFile || !jar) return;
     await openEditor(langFile.content, langFile.sessionName, jar);
   };
 
@@ -252,6 +267,7 @@ const App = () => {
   };
 
   const handleExportJson = (translations) => {
+    if (!session) return;
     const translationObject = createTranslationObject(translations);
     if (Object.keys(translationObject).length === 0) {
       toast("Немає перекладів для експорту.", "warning");
@@ -259,7 +275,7 @@ const App = () => {
     }
     const jsonString = JSON.stringify(translationObject, null, 2);
     const blob = new Blob([jsonString], { type: "application/json" });
-    triggerDownload(blob, `${session.pack.language}.json`);
+    triggerDownload(blob, `${session.pack?.language ?? DEFAULT_LANGUAGE}.json`);
     toast("Файл JSON завантажено.", "success");
   };
 
@@ -305,42 +321,64 @@ const App = () => {
     }
   };
 
-  const buildPackFiles = ({ translations, sources }, pack) =>
+  const buildPackFiles = ({ translations, sources }, pack, name) =>
     buildResourcePackFiles({
       translations,
       pack,
-      description: `Переклад: ${packTitle(session.name)} (Movnyk)`,
+      description: `Переклад: ${packTitle(name)} (Movnyk)`,
       bookSources: sources,
     });
 
   const handleExportResourcePack = async (translations) => {
-    const sources = bookSources ?? (session.books.length > 0 ? await loadBookSources(session.id) : null);
-    const { files, ...summary } = await buildPackFiles({ translations, sources }, session.pack);
-    if (Object.keys(files).every((path) => path === "pack.mcmeta")) {
-      toast(
-        bookSourcesWarning(summary) ?? invalidGuidePagesWarning(summary) ?? "Немає перекладів для експорту.",
-        "warning"
+    if (!session) return;
+    const activeSession = session;
+    const request = openRequestRef.current;
+    try {
+      const sources =
+        bookSources ?? (activeSession.books.length > 0 ? await loadBookSources(activeSession.id) : null);
+      if (request !== openRequestRef.current) return;
+      const { files, ...summary } = await buildPackFiles(
+        { translations, sources },
+        activeSession.pack,
+        activeSession.name
       );
-      return;
+      if (request !== openRequestRef.current) return;
+      if (Object.keys(files).every((path) => path === "pack.mcmeta")) {
+        toast(
+          bookSourcesWarning(summary) ?? invalidGuidePagesWarning(summary) ?? "Немає перекладів для експорту.",
+          "warning"
+        );
+        return;
+      }
+      setPackExport({ translations, sources, summary });
+    } catch (error) {
+      if (request !== openRequestRef.current) return;
+      console.error("Resource pack preparation failed:", error);
+      toast("Не вдалося підготувати ресурспак.", "error");
     }
-    setPackExport({ translations, sources, summary });
   };
 
   const handleConfirmResourcePack = async (pack) => {
-    const { files } = await buildPackFiles(packExport, pack);
-    const zip = new JSZip();
-    for (const [path, content] of Object.entries(files)) zip.file(path, content);
+    if (!session || !packExport) return;
+    const activeSession = session;
+    const activeExport = packExport;
+    const request = openRequestRef.current;
     let blob;
     try {
+      const { files } = await buildPackFiles(activeExport, pack, activeSession.name);
+      const zip = new JSZip();
+      for (const [path, content] of Object.entries(files)) zip.file(path, content);
       blob = await zip.generateAsync({ type: "blob" });
     } catch (error) {
+      if (request !== openRequestRef.current) return;
       console.error("Resource pack generation failed:", error);
       toast("Не вдалося створити ресурспак.", "error");
       return;
     }
-    setSession({ ...session, pack });
+    if (request !== openRequestRef.current) return;
+    setSession((prev) => (prev ? { ...prev, pack } : prev));
     setPackExport(null);
-    triggerDownload(blob, `${packFileBase(session.name)}-${pack.language}.zip`);
+    triggerDownload(blob, `${packFileBase(activeSession.name)}-${pack.language}.zip`);
     toast("Ресурспак завантажено.", "success");
   };
 
@@ -355,7 +393,7 @@ const App = () => {
           />
         );
       case "editor":
-        return initialTranslations ? (
+        return initialTranslations && session ? (
           <EditorScreen
             modalOpen={packExport !== null}
             initialTranslations={initialTranslations}
@@ -384,7 +422,7 @@ const App = () => {
   return (
     <div className={"movnyk h-full w-full"}>
       <ErrorBoundary>{renderScreen()}</ErrorBoundary>
-      {packExport && (
+      {packExport && session && (
         <ExportPackModal
           pack={session.pack}
           summary={packExport.summary}

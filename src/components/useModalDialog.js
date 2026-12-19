@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
-const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])";
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 // Esc closes the dialog, Tab stays inside it, and closing hands focus back to
 // the button that opened it. The dialog element needs tabIndex={-1} so it can
@@ -21,17 +22,25 @@ const useModalDialog = (dialogRef, onRequestClose, active = true) => {
     if (!active) return undefined;
     const handleKeyDown = (e) => {
       if (e.isComposing) return;
+      const dialog = dialogRef.current;
+      if (!dialog) return;
       if (e.key === "Escape") {
+        if (e.repeat) return;
         onRequestClose();
       } else if (e.key === "Tab") {
-        const focusable = dialogRef.current.querySelectorAll(FOCUSABLE);
+        const focusable = dialog.querySelectorAll(FOCUSABLE);
+        if (focusable.length === 0) {
+          e.preventDefault();
+          dialog.focus();
+          return;
+        }
         const first = focusable[0];
         const last = focusable[focusable.length - 1];
         const activeEl = document.activeElement;
-        const focusIsInside = dialogRef.current.contains(activeEl);
+        const focusIsInside = dialog.contains(activeEl);
         // The dialog itself holds focus right after opening; Shift+Tab from
         // there would otherwise leave for the page behind the backdrop.
-        const atStart = activeEl === first || activeEl === dialogRef.current;
+        const atStart = activeEl === first || activeEl === dialog;
         if (!focusIsInside || (e.shiftKey && atStart)) {
           e.preventDefault();
           (e.shiftKey ? last : first).focus();

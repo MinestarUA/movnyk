@@ -7,11 +7,13 @@ import SettingsModal from "./SettingsModal";
 import WalkingCat from "./WalkingCat.jsx";
 import RewardsLayer from "./RewardsLayer";
 import LevelUpScreen from "./LevelUpScreen";
+import ConfirmDialog from "./ConfirmDialog";
 import { useToast } from "./Toast";
 import { loadSettings, saveSettings, hasApiKey, buildSearchPrompt } from "../lib/settings";
 import { translateAll, translateSingle } from "../lib/ai";
 import { ApiKeyError } from "../lib/apiErrors";
 import { mergeLangFile } from "../lib/importing";
+import { readJar } from "../lib/jar";
 import { collectTranslationFiles, translationsFromArchive } from "../lib/translationArchive";
 import { saveSession } from "../lib/sessions";
 import { loadBookSources } from "../lib/bookSources";
@@ -42,7 +44,7 @@ import {
   planReplaceAll,
 } from "../lib/searching";
 import { getCaseShortcutAction, applyCaseShortcut } from "../lib/caseConversion";
-import { getTokenShortcutIndex, isQaShortcut } from "../lib/keyboardShortcuts";
+import { getTokenShortcutIndex, isQaShortcut, matchesKey } from "../lib/keyboardShortcuts";
 import { checkTranslationQA } from "../lib/qa";
 import { extractTokens } from "../lib/tokens";
 import { buildWordAutocompleteWords } from "../lib/wordAutocomplete";
@@ -102,13 +104,115 @@ const AMBER_CHIP = {
   off: "border-warning/30 bg-warning/10 text-warning hover:border-warning/60 hover:bg-warning/15",
   dot: "bg-warning",
 };
+const QA_CHIP = {
+  on: "border-orange-400 bg-orange-400/20 text-orange-300",
+  off: "border-orange-400/30 bg-orange-400/10 text-orange-300 hover:border-orange-400/60 hover:bg-orange-400/15",
+  dot: "bg-orange-400",
+};
+
+const MAX_HISTORY = 50;
+
+const diffRows = (prev, next) => {
+  if (prev === next || prev.length !== next.length) return null;
+  const changes = [];
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a !== b &&
+      a.key === b.key &&
+      (a.translated !== b.translated || a.confirmed !== b.confirmed || a.unsynced !== b.unsynced)
+    ) {
+      changes.push({
+        key: a.key,
+        before: { translated: a.translated, confirmed: a.confirmed, unsynced: a.unsynced },
+        after: { translated: b.translated, confirmed: b.confirmed, unsynced: b.unsynced },
+      });
+    }
+  }
+  return changes.length > 0 ? changes : null;
+};
+
+const applyHistoryEntry = (rows, entry, side) => {
+  const byKey = new Map(entry.map((c) => [c.key, c[side]]));
+  return rows.map((row) => {
+    const snap = byKey.get(row.key);
+    if (!snap) return row;
+    return {
+      ...row,
+      translated: snap.translated,
+      confirmed: snap.confirmed,
+      unsynced: snap.unsynced,
+    };
+  });
+};
+
+const buildStructure = (rows) => {
+  const bookFormatsSet = new Set();
+  const duplicateCounts = new Map();
+  for (const t of rows) {
+    const fmt = bookFormatOf(t.key);
+    if (fmt) bookFormatsSet.add(fmt);
+    if (t.original) {
+      duplicateCounts.set(t.original, (duplicateCounts.get(t.original) || 0) + 1);
+    }
+  }
+  return { bookFormats: [...bookFormatsSet], duplicateCounts };
+};
+
+// Cache QA presence per (syntax, row object): immutable row updates mean only
+// the edited row re-runs checkTranslationQA inside the stats pass.
+const qaHasIssuesBySyntax = new WeakMap();
+const rowHasQaIssues = (item, syntax) => {
+  let byRow = qaHasIssuesBySyntax.get(syntax);
+  if (!byRow) {
+    byRow = new WeakMap();
+    qaHasIssuesBySyntax.set(syntax, byRow);
+  }
+  if (byRow.has(item)) return byRow.get(item);
+  const hasIssues = checkTranslationQA(item.original, item.translated, syntax, item.key).length > 0;
+  byRow.set(item, hasIssues);
+  return hasIssues;
+};
+
+const pickOriginalLangFile = (langFiles, sessionName, currentKeys) => {
+  if (langFiles.length === 0) return null;
+  if (langFiles.length === 1) return langFiles[0];
+  const sepIdx = sessionName?.lastIndexOf(" · ") ?? -1;
+  const preferredPath = sepIdx >= 0 ? sessionName.slice(sepIdx + 3) : null;
+  if (preferredPath) {
+    const exact = langFiles.find((f) => f.name === preferredPath);
+    if (exact) return exact;
+  }
+  const keyOverlap = (file) => {
+    let count = 0;
+    for (const k of Object.keys(file.content)) {
+      if (currentKeys.has(k)) count += 1;
+    }
+    return count;
+  };
+  const english = langFiles.filter((f) => /\/en_us\.(json|lang)$/i.test(f.name));
+  const candidates = english.length > 0 ? english : langFiles;
+  let best = candidates[0];
+  let bestScore = keyOverlap(best);
+  for (let i = 1; i < candidates.length; i += 1) {
+    const score = keyOverlap(candidates[i]);
+    if (score > bestScore) {
+      best = candidates[i];
+      bestScore = score;
+    }
+  }
+  return best;
+};
 
 const SHORTCUTS = [
   ["Enter", "затвердити й далі"],
   ["Ctrl+↑/↓", "навігація"],
+  ["F8 / Shift+F8", "наступний / попередній рядок уваги"],
   ["Ctrl+F", "пошук"],
   ["Ctrl+Shift+F", "довідник проєкту"],
   ["Ctrl+D", "шукати виділене в довіднику"],
+  ["Ctrl+Z / Ctrl+Y", "скасувати / повторити (поза полем)"],
   ["Tab", "прийняти автопідказку"],
   ["Alt+Z/X/C", "регістр"],
   ["Alt+Q", "попередження QA"],
@@ -131,6 +235,21 @@ const EditorScreen = ({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aiState, setAiState] = useState({ running: false, done: 0, total: 0 });
   const abortRef = useRef(null);
+  const bulkToastDismissRef = useRef(null);
+  const [confirmDialog, setConfirmDialog] = useState(null);
+  const [saveFailed, setSaveFailed] = useState(false);
+
+  const dismissBulkToast = useCallback(() => {
+    const dismiss = bulkToastDismissRef.current;
+    bulkToastDismissRef.current = null;
+    if (typeof dismiss === "function") dismiss();
+  }, []);
+
+  useEffect(() => () => {
+    abortRef.current?.abort();
+    dismissBulkToast();
+  }, [dismissBulkToast]);
+
   const [translations, setTranslations] = useState(() =>
     initialTranslations.map((t) => ({
       key: t.key,
@@ -140,6 +259,7 @@ const EditorScreen = ({
       unsynced: Boolean(t.unsynced),
     }))
   );
+  const [structure, setStructure] = useState(() => buildStructure(translations));
   const openedTranslationsRef = useRef(translations);
   // An archive import awaits file reads, so it merges into the rows as they are
   // when the read finishes, not as they were when it started.
@@ -148,13 +268,120 @@ const EditorScreen = ({
     latestTranslationsRef.current = translations;
   }, [translations]);
 
+  // Undo/Redo history stack capped at MAX_HISTORY changed-row snapshots.
+  // historyRef avoids stale closures on rapid Ctrl+Z / Ctrl+Y presses.
+  const historyRef = useRef({ past: [], future: [] });
+  const [historyMeta, setHistoryMeta] = useState({ canUndo: false, canRedo: false });
+  const manualBatchRef = useRef(null);
+  const [hasPendingManualEdit, setHasPendingManualEdit] = useState(false);
+
+  const syncHistoryMeta = useCallback(() => {
+    setHistoryMeta({
+      canUndo: historyRef.current.past.length > 0,
+      canRedo: historyRef.current.future.length > 0,
+    });
+  }, []);
+
+  const pushHistory = useCallback(
+    (entry) => {
+      if (!entry || entry.length === 0) return;
+      historyRef.current = {
+        past: [...historyRef.current.past.slice(-(MAX_HISTORY - 1)), entry],
+        future: [],
+      };
+      syncHistoryMeta();
+    },
+    [syncHistoryMeta]
+  );
+
+  const clearHistory = useCallback(() => {
+    manualBatchRef.current = null;
+    setHasPendingManualEdit(false);
+    historyRef.current = { past: [], future: [] };
+    syncHistoryMeta();
+  }, [syncHistoryMeta]);
+
+  const flushManualBatch = useCallback(() => {
+    const batch = manualBatchRef.current;
+    if (!batch || batch.changes.size === 0) {
+      manualBatchRef.current = null;
+      setHasPendingManualEdit(false);
+      return;
+    }
+    const entry = [...batch.changes.values()];
+    manualBatchRef.current = null;
+    setHasPendingManualEdit(false);
+    pushHistory(entry);
+  }, [pushHistory]);
+
+  const applyDiscreteChange = useCallback(
+    (transform) => {
+      flushManualBatch();
+      const prev = latestTranslationsRef.current;
+      const next = transform(prev);
+      const entry = diffRows(prev, next);
+      if (!entry) return prev;
+      latestTranslationsRef.current = next;
+      setTranslations(next);
+      pushHistory(entry);
+      return next;
+    },
+    [flushManualBatch, pushHistory]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (manualBatchRef.current && manualBatchRef.current.changes.size > 0) {
+      const entry = [...manualBatchRef.current.changes.values()];
+      manualBatchRef.current = null;
+      setHasPendingManualEdit(false);
+      const prev = latestTranslationsRef.current;
+      const next = applyHistoryEntry(prev, entry, "before");
+      latestTranslationsRef.current = next;
+      setTranslations(next);
+      historyRef.current = {
+        past: historyRef.current.past,
+        future: [entry, ...historyRef.current.future].slice(0, MAX_HISTORY),
+      };
+      syncHistoryMeta();
+      return;
+    }
+    const { past, future } = historyRef.current;
+    if (past.length === 0) return;
+    const entry = past[past.length - 1];
+    const prev = latestTranslationsRef.current;
+    const next = applyHistoryEntry(prev, entry, "before");
+    latestTranslationsRef.current = next;
+    setTranslations(next);
+    historyRef.current = {
+      past: past.slice(0, -1),
+      future: [entry, ...future].slice(0, MAX_HISTORY),
+    };
+    syncHistoryMeta();
+  }, [syncHistoryMeta]);
+
+  const handleRedo = useCallback(() => {
+    flushManualBatch();
+    const { past, future } = historyRef.current;
+    if (future.length === 0) return;
+    const entry = future[0];
+    const prev = latestTranslationsRef.current;
+    const next = applyHistoryEntry(prev, entry, "after");
+    latestTranslationsRef.current = next;
+    setTranslations(next);
+    historyRef.current = {
+      past: [...past, entry].slice(-MAX_HISTORY),
+      future: future.slice(1),
+    };
+    syncHistoryMeta();
+  }, [flushManualBatch, syncHistoryMeta]);
+
   // Detected from the current lang originals, so applying a new original re-detects.
   const [detectedSyntaxIds, setDetectedSyntaxIds] = useState(() =>
     detectSyntaxExtensions(
       Object.fromEntries(translations.filter((t) => !isBookKey(t.key)).map((t) => [t.key, t.original]))
     )
   );
-  const books = session.books ?? [];
+  const books = useMemo(() => session.books ?? [], [session.books]);
   // Book text is always the markup of its format, whatever the settings or
   // detection say; lang rows follow the settings.
   const langSyntaxIds = activeSyntaxIds(settings, detectedSyntaxIds);
@@ -166,12 +393,16 @@ const EditorScreen = ({
     },
     [langSyntax]
   );
-  const wordSyntax = useMemo(() => {
-    const bookFormats = translations.map((t) => bookFormatOf(t.key)).filter(Boolean);
-    return getSyntax([...new Set([...langSyntax.extensions.map(({ id }) => id), ...bookFormats])]);
-  }, [translations, langSyntax]);
+  const wordSyntax = useMemo(
+    () => getSyntax([...new Set([...langSyntax.extensions.map(({ id }) => id), ...structure.bookFormats])]),
+    [langSyntax, structure.bookFormats]
+  );
 
   const [query, setQuery] = useState("");
+  const queryRef = useRef(query);
+  useEffect(() => {
+    queryRef.current = query;
+  }, [query]);
   // { key, text }: the row whose QA warning details Alt+Q has opened, and the text they were opened for.
   const [qaDetails, setQaDetails] = useState(null);
   const [regexMode, setRegexMode] = useState(false);
@@ -183,6 +414,7 @@ const EditorScreen = ({
   const [preserveCase, setPreserveCase] = useState(false);
   const [filterUntranslated, setFilterUntranslated] = useState(false);
   const [filterUnconfirmed, setFilterUnconfirmed] = useState(false);
+  const [filterQa, setFilterQa] = useState(false);
   const [scope, setScope] = useState("all"); // "all" | "lang" | a book root
   const [selectedKey, setSelectedKey] = useState(() => translations[0]?.key ?? null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -195,20 +427,22 @@ const EditorScreen = ({
   const [removedRows, setRemovedRows] = useState(initialRemovedRows);
   const [suggestingKey, setSuggestingKey] = useState(null);
   const wordAutocompleteEnabled = settings.wordAutocompleteEnabled !== false;
+  const qaEnabled = settings.qaChecksEnabled !== false;
+  const effectiveFilterQa = qaEnabled && filterQa;
+
+  // Debounce word autocomplete dictionary rebuild so rapid typing stays instant.
+  const [deferredTranslationsForWords, setDeferredTranslationsForWords] = useState(translations);
+  useEffect(() => {
+    if (!wordAutocompleteEnabled) return undefined;
+    const id = setTimeout(() => setDeferredTranslationsForWords(translations), 250);
+    return () => clearTimeout(id);
+  }, [translations, wordAutocompleteEnabled]);
   const wordAutocompleteWords = useMemo(
-    () => (wordAutocompleteEnabled ? buildWordAutocompleteWords(translations, wordSyntax) : []),
-    [translations, wordAutocompleteEnabled, wordSyntax]
+    () => (wordAutocompleteEnabled ? buildWordAutocompleteWords(deferredTranslationsForWords, wordSyntax) : []),
+    [deferredTranslationsForWords, wordAutocompleteEnabled, wordSyntax]
   );
 
-  const duplicateCounts = useMemo(() => {
-    const counts = new Map();
-    for (const t of translations) {
-      if (t.original) {
-        counts.set(t.original, (counts.get(t.original) || 0) + 1);
-      }
-    }
-    return counts;
-  }, [translations]);
+  const duplicateCounts = structure.duplicateCounts;
 
   const listRef = useRef(null);
   // Only pull focus into a row when the user navigates via keyboard, so typing
@@ -223,15 +457,59 @@ const EditorScreen = ({
     [query, regexMode, caseSensitive, wholeWord]
   );
 
-  const confirmedCount = useMemo(
-    () => translations.filter((t) => t.confirmed && isTranslatable(t)).length,
-    [translations]
-  );
-  const total = useMemo(
-    () => translations.filter(isTranslatable).length,
-    [translations]
-  );
-  const progress = total ? Math.floor((confirmedCount / total) * 100) : 0;
+  // Single-pass stats calculation (counts, char-weighted progress, QA warning set).
+  const {
+    confirmedCount,
+    total,
+    progress,
+    untranslatedCount,
+    unconfirmedCount,
+    charTotal,
+    confirmedChars,
+    charProgress,
+    qaCount,
+    qaIssueKeys,
+  } = useMemo(() => {
+    let confirmed = 0;
+    let totalRows = 0;
+    let untranslated = 0;
+    let unconfirmed = 0;
+    let totalChars = 0;
+    let doneChars = 0;
+    const qaKeys = new Set();
+    for (const t of translations) {
+      if (!isTranslatable(t)) continue;
+      totalRows += 1;
+      const len = t.original.length;
+      totalChars += len;
+      const hasDraft = Boolean(t.translated.trim());
+      if (!hasDraft) {
+        untranslated += 1;
+      } else {
+        if (t.confirmed) {
+          confirmed += 1;
+          doneChars += len;
+        } else {
+          unconfirmed += 1;
+        }
+        if (qaEnabled && rowHasQaIssues(t, syntaxFor(t.key))) {
+          qaKeys.add(t.key);
+        }
+      }
+    }
+    return {
+      confirmedCount: confirmed,
+      total: totalRows,
+      progress: totalRows ? Math.floor((confirmed / totalRows) * 100) : 0,
+      untranslatedCount: untranslated,
+      unconfirmedCount: unconfirmed,
+      charTotal: totalChars,
+      confirmedChars: doneChars,
+      charProgress: totalChars ? Math.floor((doneChars / totalChars) * 100) : 0,
+      qaCount: qaKeys.size,
+      qaIssueKeys: qaKeys,
+    };
+  }, [translations, qaEnabled, syntaxFor]);
 
   const rewardsEnabled = settings.rewardsEnabled !== false;
   const { unlockedLevel, celebratingLevel, queuedCount, dismiss, dismissAll } = useLevelUps(
@@ -248,7 +526,7 @@ const EditorScreen = ({
   });
 
   const filtered = useMemo(() => {
-    const statusActive = filterUntranslated || filterUnconfirmed;
+    const statusActive = filterUntranslated || filterUnconfirmed || effectiveFilterQa;
     const result = [];
     translations.forEach((item, originalIndex) => {
       if (item.key === stolenKey) return;
@@ -258,7 +536,8 @@ const EditorScreen = ({
       const matchesStatus =
         !statusActive ||
         (filterUntranslated && empty && translatable) ||
-        (filterUnconfirmed && !empty && !item.confirmed && translatable);
+        (filterUnconfirmed && !empty && !item.confirmed && translatable) ||
+        (effectiveFilterQa && qaIssueKeys.has(item.key));
       const passes = matchesQuery && matchesStatus && rowInScope(item.key, scope);
       // The selected row is pinned into view even when it fails the query or
       // status filter, so the row being edited never vanishes mid-work.
@@ -266,43 +545,35 @@ const EditorScreen = ({
       if (passes || pinned) result.push({ ...item, originalIndex, pinned });
     });
     return result;
-  }, [translations, queryRe, queryError, filterUntranslated, filterUnconfirmed, scope, selectedKey, stolenKey]);
+  }, [
+    translations,
+    queryRe,
+    queryError,
+    filterUntranslated,
+    filterUnconfirmed,
+    effectiveFilterQa,
+    qaIssueKeys,
+    scope,
+    selectedKey,
+    stolenKey,
+  ]);
 
   // Rows the status filter hides even though they match the search query —
   // surfaced as a banner so a filtered-out search is never a dead end.
   const hiddenMatches = useMemo(() => {
     if (!queryRe || queryError) return 0;
-    if (!(filterUntranslated || filterUnconfirmed)) return 0;
+    if (!(filterUntranslated || filterUnconfirmed || effectiveFilterQa)) return 0;
     if (filtered.some((item) => !item.pinned)) return 0;
     return translations.filter((t) => rowInScope(t.key, scope) && itemMatches(t, queryRe)).length;
-  }, [translations, queryRe, queryError, filterUntranslated, filterUnconfirmed, scope, filtered]);
+  }, [translations, queryRe, queryError, filterUntranslated, filterUnconfirmed, effectiveFilterQa, scope, filtered]);
 
-  const untranslatedCount = useMemo(
+  const bulkConfirmCandidates = useMemo(
     () =>
-      translations.filter((t) => !t.translated.trim() && isTranslatable(t)).length,
-    [translations]
+      filtered.filter(
+        (item) => !item.pinned && isTranslatable(item) && item.translated.trim() && !item.confirmed
+      ),
+    [filtered]
   );
-  const unconfirmedCount = useMemo(
-    () =>
-      translations.filter((t) => t.translated.trim() && !t.confirmed && isTranslatable(t))
-        .length,
-    [translations]
-  );
-
-  // Character-weighted progress: a long confirmed row moves the second cat
-  // further than a short one. Weight is the source string length.
-  const charTotal = useMemo(
-    () => translations.filter(isTranslatable).reduce((sum, t) => sum + t.original.length, 0),
-    [translations]
-  );
-  const confirmedChars = useMemo(
-    () =>
-      translations
-        .filter((t) => t.confirmed && isTranslatable(t))
-        .reduce((sum, t) => sum + t.original.length, 0),
-    [translations]
-  );
-  const charProgress = charTotal ? Math.floor((confirmedChars / charTotal) * 100) : 0;
 
   // Derive the effective selection so it stays valid when the filtered set
   // changes, without needing an effect to reconcile state.
@@ -329,6 +600,7 @@ const EditorScreen = ({
     const save = () => {
       pendingSaveRef.current = null;
       const ok = saveSession({ ...session, translations });
+      setSaveFailed(!ok);
       if (!ok && !quotaWarnedRef.current) {
         quotaWarnedRef.current = true;
         toast("Не вдалося зберегти сесію: вичерпано сховище браузера.", "warning");
@@ -340,6 +612,16 @@ const EditorScreen = ({
   }, [session, translations, toast]);
   useEffect(() => () => pendingSaveRef.current?.(), []);
 
+  useEffect(() => {
+    if (!aiState.running && !saveFailed) return undefined;
+    const handleBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [aiState.running, saveFailed]);
+
   // Scroll the selected row into view.
   useEffect(() => {
     if (listRef.current && activeIndex >= 0) {
@@ -350,23 +632,60 @@ const EditorScreen = ({
   const move = useCallback(
     (delta) => {
       if (filtered.length === 0) return;
+      flushManualBatch();
       const base = activeIndex >= 0 ? activeIndex : 0;
       const next = Math.min(Math.max(base + delta, 0), filtered.length - 1);
       focusRequestRef.current = true;
       setSelectedKey(filtered[next].key);
     },
-    [filtered, activeIndex]
+    [filtered, activeIndex, flushManualBatch]
+  );
+
+  const isAttentionItem = useCallback(
+    (item) => {
+      if (!isTranslatable(item)) return false;
+      if (!item.translated.trim()) return true;
+      if (!item.confirmed) return true;
+      return qaEnabled && qaIssueKeys.has(item.key);
+    },
+    [qaEnabled, qaIssueKeys]
+  );
+
+  const hasAttentionRows = useMemo(
+    () => filtered.some(isAttentionItem),
+    [filtered, isAttentionItem]
+  );
+
+  const jumpToAttention = useCallback(
+    (direction) => {
+      if (filtered.length === 0) {
+        toast("Немає рядків, що потребують уваги.", "info");
+        return;
+      }
+      const start = activeIndex >= 0 ? activeIndex : 0;
+      for (let step = 1; step <= filtered.length; step += 1) {
+        const idx = (start + step * direction + filtered.length) % filtered.length;
+        const candidate = filtered[idx];
+        if (isAttentionItem(candidate)) {
+          if (idx === activeIndex) {
+            toast("Це єдиний рядок, що потребує уваги.", "info");
+            return;
+          }
+          flushManualBatch();
+          focusRequestRef.current = true;
+          setSelectedKey(candidate.key);
+          return;
+        }
+      }
+      toast("Немає рядків, що потребують уваги.", "info");
+    },
+    [filtered, activeIndex, isAttentionItem, flushManualBatch, toast]
   );
 
   useEffect(() => {
     const handleKeyDown = (e) => {
-      // Dialogs own the keyboard: the editor's shortcuts must not fire behind them.
-      if (modalOpen || settingsOpen) return;
-      // The editor listens in the capture phase, before the level-up screen dismisses on Enter.
-      if (celebratingLevel && e.key === "Enter") {
-        e.preventDefault();
-        return;
-      }
+      // Dialogs and level-up screen own the keyboard: editor shortcuts must not fire behind them.
+      if (modalOpen || settingsOpen || confirmDialog || celebratingLevel) return;
 
       // Escape closes the shortcut popover and goes no further, so it does not also run the editor's Esc handling.
       if (shortcutsOpen && e.key === "Escape") {
@@ -378,26 +697,49 @@ const EditorScreen = ({
 
       const active = document.activeElement;
       const isTranslationField = active?.dataset?.role === "translation";
+      const inEditable = active?.tagName === "TEXTAREA" || active?.tagName === "INPUT";
+      const inDialog = Boolean(active?.closest?.("dialog, [role='dialog'], [role='alertdialog']"));
+      const inReferenceDrawer = Boolean(
+        active?.closest?.('[data-reference-drawer="true"]') || active === referenceInputRef.current
+      );
+
+      if (e.key === "F8" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        jumpToAttention(e.shiftKey ? -1 : 1);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !inEditable) {
+        if (matchesKey(e, "KeyZ", "z", "я", 90) && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+          return;
+        }
+        if (matchesKey(e, "KeyY", "y", "н", 89) || (matchesKey(e, "KeyZ", "z", "я", 90) && e.shiftKey)) {
+          e.preventDefault();
+          handleRedo();
+          return;
+        }
+      }
 
       const caseAction = getCaseShortcutAction(e);
       if (caseAction) {
         e.preventDefault();
         e.stopPropagation();
-        const isOtherEditable =
-          (active?.tagName === "INPUT" || active?.tagName === "TEXTAREA") && !isTranslationField;
+        const isOtherEditable = inEditable && !isTranslationField;
         if (isOtherEditable) return;
 
-        const activeItem = activeIndex >= 0 ? filtered[activeIndex] : null;
-        if (!activeItem) return;
+        const targetItem = activeIndex >= 0 ? filtered[activeIndex] : null;
+        if (!targetItem) return;
 
         const el = isTranslationField
           ? active
           : document.querySelector(
-              `textarea[data-role="translation"][data-key="${CSS.escape(activeItem.key)}"]`
+              `textarea[data-role="translation"][data-key="${CSS.escape(targetItem.key)}"]`
             );
-        const currentText = el ? el.value : activeItem.translated;
+        const currentText = el ? el.value : targetItem.translated;
         const savedPos =
-          cursorPositionRef.current?.key === activeItem.key ? cursorPositionRef.current : null;
+          cursorPositionRef.current?.key === targetItem.key ? cursorPositionRef.current : null;
         const selStart = el ? el.selectionStart : (savedPos?.start ?? currentText.length);
         const selEnd = el ? el.selectionEnd : (savedPos?.end ?? selStart);
 
@@ -406,16 +748,16 @@ const EditorScreen = ({
           selStart,
           selEnd,
           caseAction,
-          syntaxFor(activeItem.key)
+          syntaxFor(targetItem.key)
         );
         cursorPositionRef.current = {
-          key: activeItem.key,
+          key: targetItem.key,
           start: selectionStart,
           end: selectionEnd,
         };
         if (changed) {
-          setTranslations((prev) =>
-            updateTranslation(prev, activeItem.originalIndex, value, {
+          applyDiscreteChange((prev) =>
+            updateTranslation(prev, targetItem.originalIndex, value, {
               syncIdenticalTranslations: settings.syncIdenticalTranslations,
               unconfirmOnEdit: settings.unconfirmOnEdit,
             })
@@ -423,7 +765,7 @@ const EditorScreen = ({
         }
         requestAnimationFrame(() => {
           const targetEl = document.querySelector(
-            `textarea[data-role="translation"][data-key="${CSS.escape(activeItem.key)}"]`
+            `textarea[data-role="translation"][data-key="${CSS.escape(targetItem.key)}"]`
           );
           if (targetEl) {
             targetEl.focus();
@@ -450,7 +792,7 @@ const EditorScreen = ({
         );
         setQaDetails(null);
         if (fixed !== item.translated) {
-          setTranslations((prev) =>
+          applyDiscreteChange((prev) =>
             updateTranslation(prev, item.originalIndex, fixed, {
               syncIdenticalTranslations: settings.syncIdenticalTranslations,
               unconfirmOnEdit: settings.unconfirmOnEdit,
@@ -470,7 +812,7 @@ const EditorScreen = ({
         const next = active.value.slice(0, active.selectionStart) + token.value + active.value.slice(active.selectionEnd);
         const caret = active.selectionStart + token.value.length;
         cursorPositionRef.current = { key: item.key, start: caret, end: caret };
-        setTranslations((prev) =>
+        applyDiscreteChange((prev) =>
           updateTranslation(prev, item.originalIndex, next, {
             syncIdenticalTranslations: settings.syncIdenticalTranslations,
             unconfirmOnEdit: settings.unconfirmOnEdit,
@@ -545,19 +887,12 @@ const EditorScreen = ({
         return;
       }
 
-      // Escape clears the search query from anywhere in the editor.
-      // Keeps focus and caret in the current translation field without shifting.
+      // Escape inside a dialog or the project reference drawer belongs to them.
       if (e.key === "Escape") {
-        let cleared = false;
-        setQuery((q) => {
-          if (q) {
-            cleared = true;
-            return "";
-          }
-          return q;
-        });
-        if (cleared) {
+        if (inDialog || inReferenceDrawer) return;
+        if (queryRef.current) {
           e.preventDefault();
+          setQuery("");
           if (isTranslationField && active) {
             focusRequestRef.current = true;
             cursorPositionRef.current = {
@@ -582,27 +917,19 @@ const EditorScreen = ({
           }
           return;
         }
-      }
 
-      // Esc outside a field (or with focus on body) returns focus to the last working row.
-      // Dialogs and the reference drawer keep their own Escape handling.
-      if (
-        e.key === "Escape" &&
-        !isTranslationField &&
-        activeKey &&
-        !referenceDrawerOpen &&
-        !celebratingLevel &&
-        !active?.closest?.("dialog, [role='dialog']")
-      ) {
-        e.preventDefault();
-        focusRequestRef.current = true;
-        listRef.current?.scrollToRow({ index: activeIndex, align: "smart" });
-        requestAnimationFrame(() => {
-          document
-            .querySelector(`textarea[data-role="translation"][data-key="${CSS.escape(activeKey)}"]`)
-            ?.focus();
-        });
-        return;
+        // Esc outside a field (or with focus on body) returns focus to the last working row.
+        if (!isTranslationField && activeKey && !referenceDrawerOpen) {
+          e.preventDefault();
+          focusRequestRef.current = true;
+          listRef.current?.scrollToRow({ index: activeIndex, align: "smart" });
+          requestAnimationFrame(() => {
+            document
+              .querySelector(`textarea[data-role="translation"][data-key="${CSS.escape(activeKey)}"]`)
+              ?.focus();
+          });
+          return;
+        }
       }
 
       // Enter (without Shift) inside a translation field confirms the current
@@ -610,7 +937,7 @@ const EditorScreen = ({
       if (e.key === "Enter" && !e.shiftKey && isTranslationField) {
         e.preventDefault();
         if (activeKey) {
-          setTranslations((prev) =>
+          applyDiscreteChange((prev) =>
             confirmTranslation(prev, activeKey, {
               syncIdenticalTranslations: settings.syncIdenticalTranslations,
               toggle: false,
@@ -664,7 +991,6 @@ const EditorScreen = ({
       }
 
       // Plain arrows navigate only when focus is not in an editable field.
-      const inEditable = active?.tagName === "TEXTAREA" || active?.tagName === "INPUT";
       if (!inEditable && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
         e.preventDefault();
         move(e.key === "ArrowDown" ? 1 : -1);
@@ -675,8 +1001,13 @@ const EditorScreen = ({
     return () => window.removeEventListener("keydown", handleKeyDown, { capture: true });
   }, [
     move,
+    jumpToAttention,
+    handleUndo,
+    handleRedo,
+    applyDiscreteChange,
     modalOpen,
     settingsOpen,
+    confirmDialog,
     celebratingLevel,
     shortcutsOpen,
     activeKey,
@@ -702,47 +1033,78 @@ const EditorScreen = ({
     return () => document.removeEventListener("pointerdown", closeOnOutsidePress, true);
   }, [shortcutsOpen]);
 
-  // Manual edits optionally drop the confirmed mark.
-  // If syncIdenticalTranslations is enabled and the group is synced, updates all synced rows with identical original text.
+  // Manual edits optionally drop the confirmed mark and coalesce per active row
+  // inside the Undo/Redo history stack.
   const handleTranslationChange = useCallback(
     (index, newValue) => {
-      setTranslations((prev) =>
-        updateTranslation(prev, index, newValue, {
-          syncIdenticalTranslations: settings.syncIdenticalTranslations,
-          unconfirmOnEdit: settings.unconfirmOnEdit,
-        })
-      );
+      const prev = latestTranslationsRef.current;
+      const target = prev[index];
+      if (!target) return;
+      if (manualBatchRef.current && manualBatchRef.current.key !== target.key) {
+        flushManualBatch();
+      }
+      const next = updateTranslation(prev, index, newValue, {
+        syncIdenticalTranslations: settings.syncIdenticalTranslations,
+        unconfirmOnEdit: settings.unconfirmOnEdit,
+      });
+      const entry = diffRows(prev, next);
+      if (!entry) return;
+      latestTranslationsRef.current = next;
+      setTranslations(next);
+
+      if (!manualBatchRef.current) {
+        manualBatchRef.current = { key: target.key, changes: new Map() };
+        setHasPendingManualEdit(true);
+      }
+      const changes = manualBatchRef.current.changes;
+      for (const c of entry) {
+        const existing = changes.get(c.key);
+        if (existing) {
+          existing.after = c.after;
+        } else {
+          changes.set(c.key, { key: c.key, before: c.before, after: c.after });
+        }
+      }
     },
-    [settings.unconfirmOnEdit, settings.syncIdenticalTranslations]
+    [settings.unconfirmOnEdit, settings.syncIdenticalTranslations, flushManualBatch]
   );
 
-  const handleSelect = useCallback((key) => {
-    setSelectedKey(key);
-    focusRequestRef.current = true;
-    cursorPositionRef.current = { key, start: null, end: null };
-    if (!window.getSelection()?.toString()) {
-      const el = document.querySelector(
-        `textarea[data-role="translation"][data-key="${CSS.escape(key)}"]`
-      );
-      el?.focus();
-    }
-  }, []);
+  const handleSelect = useCallback(
+    (key) => {
+      if (manualBatchRef.current && manualBatchRef.current.key !== key) {
+        flushManualBatch();
+      }
+      setSelectedKey(key);
+      focusRequestRef.current = true;
+      cursorPositionRef.current = { key, start: null, end: null };
+      if (!window.getSelection()?.toString()) {
+        const el = document.querySelector(
+          `textarea[data-role="translation"][data-key="${CSS.escape(key)}"]`
+        );
+        el?.focus();
+      }
+    },
+    [flushManualBatch]
+  );
 
   const handleConfirmToggle = useCallback(
     (key) => {
-      setTranslations((prev) =>
+      applyDiscreteChange((prev) =>
         confirmTranslation(prev, key, {
           syncIdenticalTranslations: settings.syncIdenticalTranslations,
           toggle: true,
         })
       );
     },
-    [settings.syncIdenticalTranslations]
+    [settings.syncIdenticalTranslations, applyDiscreteChange]
   );
 
-  const handleToggleSync = useCallback((original) => {
-    setTranslations((prev) => toggleGroupSync(prev, original));
-  }, []);
+  const handleToggleSync = useCallback(
+    (original) => {
+      applyDiscreteChange((prev) => toggleGroupSync(prev, original));
+    },
+    [applyDiscreteChange]
+  );
 
   const handleSuggest = useCallback(
     async (item) => {
@@ -755,7 +1117,12 @@ const EditorScreen = ({
       try {
         const suggestion = await translateSingle(item.original, settings, { syntax: syntaxFor(item.key) });
         if (suggestion) {
-          handleTranslationChange(item.originalIndex, suggestion);
+          applyDiscreteChange((prev) =>
+            updateTranslation(prev, item.originalIndex, suggestion, {
+              syncIdenticalTranslations: settings.syncIdenticalTranslations,
+              unconfirmOnEdit: settings.unconfirmOnEdit,
+            })
+          );
           toast("Переклад застосовано!", "success");
         }
       } catch (err) {
@@ -764,17 +1131,23 @@ const EditorScreen = ({
         setSuggestingKey(null);
       }
     },
-    [settings, syntaxFor, toast, handleTranslationChange]
+    [settings, syntaxFor, toast, applyDiscreteChange]
   );
 
-  const handleNavigateFromDrawer = useCallback((key) => {
-    // Clear search and filters so the target row is guaranteed to be listed
-    setQuery("");
-    setFilterUntranslated(false);
-    setFilterUnconfirmed(false);
-    setSelectedKey(key);
-    focusRequestRef.current = true;
-  }, []);
+  const handleNavigateFromDrawer = useCallback(
+    (key) => {
+      // Clear search, filters and scope so the target row is guaranteed to be listed
+      flushManualBatch();
+      setQuery("");
+      setFilterUntranslated(false);
+      setFilterUnconfirmed(false);
+      setFilterQa(false);
+      setScope("all");
+      setSelectedKey(key);
+      focusRequestRef.current = true;
+    },
+    [flushManualBatch]
+  );
 
   const replaceOptions = useMemo(
     () => ({ regex: regexMode, caseSensitive, wholeWord, preserveCase }),
@@ -816,17 +1189,69 @@ const EditorScreen = ({
     [replaceMode, queryRe, query, replaceValue, replaceOptions, showFillPreview]
   );
 
+  const showUndoToast = useCallback(
+    (message, undo) => {
+      dismissBulkToast();
+      const dismiss = toast(message, "success", 10000, {
+        label: "Скасувати",
+        onClick: () => applyDiscreteChange((prev) => revertBulkEdit(prev, undo)),
+      });
+      bulkToastDismissRef.current = typeof dismiss === "function" ? dismiss : null;
+    },
+    [dismissBulkToast, toast, applyDiscreteChange]
+  );
+
   const applyBulkWithUndo = useCallback(
     (edits, { unconfirm, doneMessage }) => {
-      const { next, undo } = applyBulkEdit(translations, edits, { unconfirm });
-      setTranslations(next);
-      toast(doneMessage(undo.length), "success", 10000, {
-        label: "Скасувати",
-        onClick: () => setTranslations((prev) => revertBulkEdit(prev, undo)),
+      let undo = [];
+      applyDiscreteChange((prev) => {
+        const result = applyBulkEdit(prev, edits, { unconfirm });
+        undo = result.undo;
+        return result.next;
       });
+      if (undo.length > 0) {
+        showUndoToast(doneMessage(undo.length), undo);
+      }
     },
-    [translations, toast]
+    [applyDiscreteChange, showUndoToast]
   );
+
+  const handleRequestBulkConfirm = useCallback(() => {
+    const count = bulkConfirmCandidates.length;
+    if (count === 0) {
+      toast("У поточному списку немає заповнених незатверджених рядків.", "info");
+      return;
+    }
+    const targetKeys = new Set(bulkConfirmCandidates.map((r) => r.key));
+    setConfirmDialog({
+      title: "Затвердити рядки",
+      message: `Позначити як затверджені всі заповнені незатверджені рядки у поточному списку (${count})?`,
+      confirmLabel: "Затвердити",
+      onConfirm: () => {
+        setConfirmDialog(null);
+        let undo = [];
+        applyDiscreteChange((prev) => {
+          const nextUndo = [];
+          const next = prev.map((t) => {
+            if (!targetKeys.has(t.key) || !t.translated.trim() || t.confirmed) return t;
+            nextUndo.push({
+              key: t.key,
+              translated: t.translated,
+              confirmed: t.confirmed,
+              applied: t.translated,
+              appliedConfirmed: true,
+            });
+            return { ...t, confirmed: true };
+          });
+          undo = nextUndo;
+          return next;
+        });
+        if (undo.length > 0) {
+          showUndoToast(`Затверджено рядків: ${undo.length}.`, undo);
+        }
+      },
+    });
+  }, [bulkConfirmCandidates, toast, applyDiscreteChange, showUndoToast]);
 
   const handleReplaceAll = useCallback(() => {
     if (!queryRe) return;
@@ -860,7 +1285,7 @@ const EditorScreen = ({
       const item = filtered[i];
       if (item.pinned || !translationMatches(item, queryRe)) continue;
       // Planned like "Replace all", so each synced follower is replaced in its own text.
-      setTranslations((prev) => {
+      applyDiscreteChange((prev) => {
         const row = prev.find((t) => t.key === item.key);
         if (!row) return prev;
         const replaceRows = (rows) => planReplaceAll(rows, query, replaceValue, replaceOptions);
@@ -881,30 +1306,52 @@ const EditorScreen = ({
       return;
     }
     toast("Збігів у перекладах не знайдено.", "info");
-  }, [queryRe, filtered, activeIndex, query, replaceValue, replaceOptions, syncIdenticalTranslations, bulkExcludedKeys, toast]);
+  }, [
+    queryRe,
+    filtered,
+    activeIndex,
+    query,
+    replaceValue,
+    replaceOptions,
+    syncIdenticalTranslations,
+    bulkExcludedKeys,
+    applyDiscreteChange,
+    toast,
+  ]);
 
-  const handleCopy = (text) => {
+  const handleCopy = useCallback((text) => {
     navigator.clipboard?.writeText(text);
-  };
+  }, []);
 
-  const handleDefinition = (item) => {
-    const draft = item.translated.trim();
-    const input = draft
-      ? buildSearchPrompt(settings.searchPrompts.correct, { original: item.original, translation: draft })
-      : buildSearchPrompt(settings.searchPrompts.translate, { original: item.original });
-    window.open(`https://www.google.com/search?q=${encodeURIComponent(input)}&udm=50`, "_blank");
-  };
+  const handleDefinition = useCallback(
+    (item) => {
+      const draft = item.translated.trim();
+      const input = draft
+        ? buildSearchPrompt(settings.searchPrompts.correct, { original: item.original, translation: draft })
+        : buildSearchPrompt(settings.searchPrompts.translate, { original: item.original });
+      window.open(`https://www.google.com/search?q=${encodeURIComponent(input)}&udm=50`, "_blank");
+    },
+    [settings.searchPrompts.correct, settings.searchPrompts.translate]
+  );
 
-  const handleLoadLangFile = (loaded) => {
-    const { next, applied, skipped } = mergeLangFile(latestTranslationsRef.current, loaded, {
-      skipIdentical: settings.skipIdenticalImport,
-      confirmImported: settings.confirmImport,
-      skipApproved: settings.skipApprovedImport,
-    });
-    latestTranslationsRef.current = next;
-    setTranslations(next);
-    return { applied, skipped };
-  };
+  const handleLoadLangFile = useCallback(
+    (loaded) => {
+      let applied = 0;
+      let skipped = 0;
+      applyDiscreteChange((prev) => {
+        const result = mergeLangFile(prev, loaded, {
+          skipIdentical: settings.skipIdenticalImport,
+          confirmImported: settings.confirmImport,
+          skipApproved: settings.skipApprovedImport,
+        });
+        applied = result.applied;
+        skipped = result.skipped;
+        return result.next;
+      });
+      return { applied, skipped };
+    },
+    [applyDiscreteChange, settings.skipIdenticalImport, settings.confirmImport, settings.skipApprovedImport]
+  );
 
   const handleLoadArchive = async (file) => {
     const zip = await JSZip.loadAsync(file);
@@ -923,16 +1370,36 @@ const EditorScreen = ({
     return { ...handleLoadLangFile(values), skippedPageCount };
   };
 
-  const handleApplyNewOriginal = (newOriginal) => {
-    const { next, removed, stats } = applyNewLangOriginal(translations, newOriginal);
-    const nextKeys = new Set(Object.keys(newOriginal));
-    setTranslations(next);
-    setDetectedSyntaxIds(detectSyntaxExtensions(newOriginal));
-    // Earlier removals that came back in this original are back in the editor,
-    // so they leave the reference panel.
-    setRemovedRows((prev) => [...prev.filter((r) => !nextKeys.has(r.key)), ...removed]);
-    return stats;
-  };
+  const handleApplyNewOriginal = useCallback(
+    (newOriginal) => {
+      const { next, removed, stats } = applyNewLangOriginal(latestTranslationsRef.current, newOriginal);
+      const nextKeys = new Set(Object.keys(newOriginal));
+      dismissBulkToast();
+      clearHistory();
+      latestTranslationsRef.current = next;
+      setTranslations(next);
+      setStructure(buildStructure(next));
+      setDetectedSyntaxIds(detectSyntaxExtensions(newOriginal));
+      // Earlier removals that came back in this original are back in the editor,
+      // so they leave the reference panel.
+      setRemovedRows((prev) => [...prev.filter((r) => !nextKeys.has(r.key)), ...removed]);
+      return stats;
+    },
+    [dismissBulkToast, clearHistory]
+  );
+
+  const handleApplyOriginalFile = useCallback(
+    async (file) => {
+      const { langFiles } = await readJar(file);
+      if (langFiles.length === 0) {
+        throw new Error("У цьому .jar файлі не знайдено файлів перекладу.");
+      }
+      const currentKeys = new Set(latestTranslationsRef.current.map((t) => t.key));
+      const chosen = pickOriginalLangFile(langFiles, session.name, currentKeys);
+      return handleApplyNewOriginal(chosen.content);
+    },
+    [session.name, handleApplyNewOriginal]
+  );
 
   const referenceEntries = useMemo(
     () => [...translations, ...removedRows],
@@ -997,6 +1464,7 @@ const EditorScreen = ({
     const controller = new AbortController();
     abortRef.current = controller;
     setAiState({ running: true, done: 0, total: targets.length });
+    const runChanges = new Map();
 
     try {
       let succeeded = 0;
@@ -1010,16 +1478,38 @@ const EditorScreen = ({
             onBatch: (batchResult, batch) => {
               // Fill only rows that are still empty, so manual edits made while the
               // run is in flight are never overwritten.
-              setTranslations((prev) => applyAutoTranslations(prev, batchResult));
+              flushManualBatch();
+              const prev = latestTranslationsRef.current;
+              const next = applyAutoTranslations(prev, batchResult);
+              const entry = diffRows(prev, next);
+              if (entry) {
+                latestTranslationsRef.current = next;
+                setTranslations(next);
+                for (const c of entry) {
+                  const existing = runChanges.get(c.key);
+                  if (existing) {
+                    existing.after = c.after;
+                  } else {
+                    runChanges.set(c.key, { key: c.key, before: c.before, after: c.after });
+                  }
+                }
+              }
               setAiState((s) => ({ ...s, done: Math.min(s.done + batch.length, s.total) }));
             },
           });
           succeeded += result.succeeded;
           failed += result.failed;
         } catch (error) {
-          // A refused key fails every group the same way; any other failure
-          // belongs to this group's rows only.
-          if (controller.signal.aborted || error instanceof ApiKeyError) throw error;
+          // A refused key, invalid model (404), or exhausted quota (456) fails
+          // every group the same way; any other failure belongs to this group.
+          if (
+            controller.signal.aborted ||
+            error instanceof ApiKeyError ||
+            error?.status === 404 ||
+            error?.status === 456
+          ) {
+            throw error;
+          }
           failed += group.length;
           firstError ??= error;
         }
@@ -1039,10 +1529,13 @@ const EditorScreen = ({
         toast(error.message || "Не вдалося виконати автопереклад.", "error");
       }
     } finally {
+      if (runChanges.size > 0) {
+        pushHistory([...runChanges.values()]);
+      }
       abortRef.current = null;
       setAiState((s) => ({ ...s, running: false }));
     }
-  }, [translations, settings, syntaxFor, toast]);
+  }, [translations, settings, syntaxFor, toast, flushManualBatch, pushHistory]);
 
   // Only the selected row differs from the collapsed height, so row heights are
   // derived from the selection during render. Offsets then move in the same
@@ -1053,6 +1546,67 @@ const EditorScreen = ({
     (index) => (index === activeIndex ? expandedRowHeight : ROW_COLLAPSED),
     [activeIndex, expandedRowHeight]
   );
+
+  const layoutKey = `${sidebarOpen}:${referenceDrawerOpen}`;
+  const visibleBooks = useMemo(
+    () => (scope === "all" && books.length > 1 ? books : null),
+    [scope, books]
+  );
+  const rowProps = useMemo(
+    () => ({
+      filtered,
+      selectedKey: activeKey,
+      qaDetailsVisible,
+      queryRe,
+      replacePreview,
+      syntaxFor,
+      qaEnabled,
+      wordAutocompleteEnabled,
+      wordAutocompleteWords,
+      wordAutocompleteKeyHandlerRef,
+      syncIdenticalTranslations,
+      duplicateCounts,
+      suggestingKey,
+      focusRequestRef,
+      cursorPositionRef,
+      handleTranslationChange,
+      handleSelect,
+      handleConfirmToggle,
+      handleToggleSync,
+      handleCopy,
+      handleDefinition,
+      handleSuggest,
+      setExpandedRowHeight,
+      layoutKey,
+      books: visibleBooks,
+    }),
+    [
+      filtered,
+      activeKey,
+      qaDetailsVisible,
+      queryRe,
+      replacePreview,
+      syntaxFor,
+      qaEnabled,
+      wordAutocompleteEnabled,
+      wordAutocompleteWords,
+      syncIdenticalTranslations,
+      duplicateCounts,
+      suggestingKey,
+      handleTranslationChange,
+      handleSelect,
+      handleConfirmToggle,
+      handleToggleSync,
+      handleCopy,
+      handleDefinition,
+      handleSuggest,
+      layoutKey,
+      visibleBooks,
+    ]
+  );
+
+  const canUndo = hasPendingManualEdit || historyMeta.canUndo;
+  const canRedo = historyMeta.canRedo;
 
   const scopeChips = [
     { id: "all", label: "Усе" },
@@ -1114,6 +1668,35 @@ const EditorScreen = ({
                 <span className="text-gray-500">символи</span> {confirmedChars} / {charTotal} · {charProgress}%
               </span>
             </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={!canUndo}
+              title="Скасувати дію (Ctrl+Z)"
+              aria-label="Скасувати дію"
+              className={`${HEADER_ICON_BTN} h-8 w-8 disabled:cursor-not-allowed disabled:opacity-40`}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M9 14 4 9l5-5" />
+                <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              onClick={handleRedo}
+              disabled={!canRedo}
+              title="Повторити дію (Ctrl+Y / Ctrl+Shift+Z)"
+              aria-label="Повторити дію"
+              className={`${HEADER_ICON_BTN} h-8 w-8 disabled:cursor-not-allowed disabled:opacity-40`}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m15 14 5-5-5-5" />
+                <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+              </svg>
+            </button>
           </div>
 
           <button
@@ -1180,6 +1763,7 @@ const EditorScreen = ({
             type="button"
             onClick={() => setSidebarOpen((v) => !v)}
             title={sidebarOpen ? "Сховати панель дій" : "Показати панель дій"}
+            aria-label={sidebarOpen ? "Сховати панель дій" : "Показати панель дій"}
             aria-pressed={sidebarOpen}
             className={`${HEADER_ICON_BTN} h-8 w-8 ${sidebarOpen ? "border-base-content/25 bg-base-200 text-base-content" : ""}`}
           >
@@ -1238,6 +1822,7 @@ const EditorScreen = ({
                 className={`mono ${toggleBtnClass(caseSensitive)}`}
                 onClick={() => setCaseSensitive((v) => !v)}
                 title="Враховувати регістр"
+                aria-label="Враховувати регістр"
                 aria-pressed={caseSensitive}
               >
                 Aa
@@ -1247,6 +1832,7 @@ const EditorScreen = ({
                 className={`mono ${toggleBtnClass(wholeWord)}`}
                 onClick={() => setWholeWord((v) => !v)}
                 title="Цілі слова"
+                aria-label="Цілі слова"
                 aria-pressed={wholeWord}
               >
                 \b
@@ -1256,6 +1842,7 @@ const EditorScreen = ({
                 className={`mono ${toggleBtnClass(regexMode)}`}
                 onClick={() => setRegexMode((v) => !v)}
                 title="Пошук за регулярним виразом"
+                aria-label="Пошук за регулярним виразом"
                 aria-pressed={regexMode}
               >
                 .*
@@ -1361,6 +1948,44 @@ const EditorScreen = ({
               <span className={`${CHIP_DOT} ${AMBER_CHIP.dot}`} />
               Незатверджені {unconfirmedCount}
             </button>
+            {qaEnabled && (
+              <button
+                type="button"
+                onClick={() => setFilterQa((v) => !v)}
+                title="Показати лише рядки з попередженнями QA"
+                aria-pressed={filterQa}
+                className={chipClass(filterQa, QA_CHIP)}
+              >
+                <span className={`${CHIP_DOT} ${QA_CHIP.dot}`} />
+                QA {qaCount}
+              </button>
+            )}
+            <div className="flex shrink-0 items-center gap-0.5 pl-1" role="group" aria-label="Навігація рядками уваги">
+              <button
+                type="button"
+                onClick={() => jumpToAttention(-1)}
+                disabled={!hasAttentionRows}
+                title="Попередній рядок уваги (Shift+F8)"
+                aria-label="Попередній рядок уваги"
+                className={`${HEADER_ICON_BTN} h-7 w-7 disabled:cursor-not-allowed disabled:opacity-40`}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <polyline points="18 15 12 9 6 15" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                onClick={() => jumpToAttention(1)}
+                disabled={!hasAttentionRows}
+                title="Наступний рядок уваги (F8)"
+                aria-label="Наступний рядок уваги"
+                className={`${HEADER_ICON_BTN} h-7 w-7 disabled:cursor-not-allowed disabled:opacity-40`}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1395,6 +2020,7 @@ const EditorScreen = ({
               className={`mono ${toggleBtnClass(preserveCase)}`}
               onClick={() => setPreserveCase((v) => !v)}
               title="Зберігати регістр при заміні"
+              aria-label="Зберігати регістр при заміні"
               aria-pressed={preserveCase}
             >
               AB
@@ -1415,100 +2041,79 @@ const EditorScreen = ({
       </div>
 
       <div className="relative flex flex-1 overflow-hidden">
-        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <div
-            className="grid h-7 shrink-0 items-center gap-[var(--space-6)] px-4"
-            style={{ gridTemplateColumns: GRID_COLUMNS }}
-          >
-            <div />
-            <div className={COLUMN_HEADER}>ОРИГІНАЛ ТА КЛЮЧ</div>
-            <div className={COLUMN_HEADER}>ПЕРЕКЛАД</div>
-            <div className={`${COLUMN_HEADER} text-right`}>ДІЇ</div>
-          </div>
-
-          {hiddenMatches > 0 && (
-            <div className="mx-4 mb-2 flex items-center justify-center gap-3 rounded-lg border border-warning/40 bg-base-200 px-4 py-2 text-sm">
-              <span>
-                Фільтр приховує збігів: <span className="font-semibold tabular-nums">{hiddenMatches}</span>
-              </span>
-              <button
-                type="button"
-                className="btn btn-xs btn-primary"
-                onClick={() => {
-                  setFilterUntranslated(false);
-                  setFilterUnconfirmed(false);
-                }}
-              >
-                Зняти фільтри й показати
-              </button>
+        <div className="flex min-w-0 flex-1 flex-col overflow-x-auto overflow-y-hidden">
+          <div className="flex min-h-0 min-w-[600px] flex-1 flex-col overflow-hidden">
+            <div
+              className="grid h-7 shrink-0 items-center gap-[var(--space-6)] px-4"
+              style={{ gridTemplateColumns: GRID_COLUMNS }}
+            >
+              <div />
+              <div className={COLUMN_HEADER}>ОРИГІНАЛ ТА КЛЮЧ</div>
+              <div className={COLUMN_HEADER}>ПЕРЕКЛАД</div>
+              <div className={`${COLUMN_HEADER} text-right`}>ДІЇ</div>
             </div>
-          )}
 
-          {filtered.length === 0 ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center text-gray-400">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-base-200 text-gray-500">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
-                  <circle cx="11" cy="11" r="7" />
-                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
-                </svg>
-              </div>
-              <p className="m-0 max-w-sm text-sm">
-                {queryError
-                  ? "Виправте синтаксис регулярного виразу в полі пошуку."
-                  : "Нічого не знайдено. Спробуйте змінити запит або зняти активні фільтри."}
-              </p>
-              {!queryError && (query || filterUntranslated || filterUnconfirmed || scope !== "all") && (
+            {hiddenMatches > 0 && (
+              <div className="mx-4 mb-2 flex items-center justify-center gap-3 rounded-lg border border-warning/40 bg-base-200 px-4 py-2 text-sm">
+                <span>
+                  Фільтр приховує збігів: <span className="font-semibold tabular-nums">{hiddenMatches}</span>
+                </span>
                 <button
                   type="button"
-                  className="btn btn-sm btn-neutral"
+                  className="btn btn-xs btn-primary"
                   onClick={() => {
-                    setQuery("");
                     setFilterUntranslated(false);
                     setFilterUnconfirmed(false);
-                    setScope("all");
+                    setFilterQa(false);
                   }}
                 >
-                  Скинути пошук і фільтри
+                  Зняти фільтри й показати
                 </button>
-              )}
-            </div>
-          ) : (
-            <div className="flex min-h-0 flex-1 px-4">
-              <List
-                listRef={listRef}
-                rowComponent={Row}
-                rowCount={filtered.length}
-                rowHeight={getRowHeight}
-                className="h-full w-full"
-                rowProps={{
-                  filtered,
-                  selectedKey: activeKey,
-                  qaDetailsVisible,
-                  queryRe,
-                  replacePreview,
-                  syntaxFor,
-                  qaEnabled: settings.qaChecksEnabled !== false,
-                  wordAutocompleteEnabled,
-                  wordAutocompleteWords,
-                  wordAutocompleteKeyHandlerRef,
-                  syncIdenticalTranslations: settings.syncIdenticalTranslations !== false,
-                  duplicateCounts,
-                  suggestingKey,
-                  focusRequestRef,
-                  cursorPositionRef,
-                  handleTranslationChange,
-                  handleSelect,
-                  handleConfirmToggle,
-                  handleToggleSync,
-                  handleCopy,
-                  handleDefinition,
-                  handleSuggest,
-                  setExpandedRowHeight,
-                  books: scope === "all" && books.length > 1 ? books : null,
-                }}
-              />
-            </div>
-          )}
+              </div>
+            )}
+
+            {filtered.length === 0 ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center text-gray-400">
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-base-200 text-gray-500">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="7" />
+                    <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                  </svg>
+                </div>
+                <p className="m-0 max-w-sm text-sm">
+                  {queryError
+                    ? "Виправте синтаксис регулярного виразу в полі пошуку."
+                    : "Нічого не знайдено. Спробуйте змінити запит або зняти активні фільтри."}
+                </p>
+                {!queryError && (query || filterUntranslated || filterUnconfirmed || effectiveFilterQa || scope !== "all") && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-neutral"
+                    onClick={() => {
+                      setQuery("");
+                      setFilterUntranslated(false);
+                      setFilterUnconfirmed(false);
+                      setFilterQa(false);
+                      setScope("all");
+                    }}
+                  >
+                    Скинути пошук і фільтри
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="flex min-h-0 flex-1 px-4">
+                <List
+                  listRef={listRef}
+                  rowComponent={Row}
+                  rowCount={filtered.length}
+                  rowHeight={getRowHeight}
+                  className="h-full w-full"
+                  rowProps={rowProps}
+                />
+              </div>
+            )}
+          </div>
         </div>
 
         <ProjectReferenceDrawer
@@ -1532,6 +2137,9 @@ const EditorScreen = ({
           onLoadLang={handleLoadLangFile}
           onLoadArchive={handleLoadArchive}
           onApplyNewOriginal={handleApplyNewOriginal}
+          onApplyOriginalFile={handleApplyOriginalFile}
+          unconfirmedFilteredCount={bulkConfirmCandidates.length}
+          onBulkConfirm={handleRequestBulkConfirm}
           skipApproved={settings.skipApprovedImport !== false}
           onSkipApprovedChange={handleSkipApprovedChange}
           skipIdentical={settings.skipIdenticalImport}
@@ -1552,6 +2160,16 @@ const EditorScreen = ({
           detectedSyntaxIds={detectedSyntaxIds}
           onSave={handleSaveSettings}
           onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {confirmDialog && (
+        <ConfirmDialog
+          title={confirmDialog.title}
+          message={confirmDialog.message}
+          confirmLabel={confirmDialog.confirmLabel}
+          onConfirm={confirmDialog.onConfirm}
+          onCancel={() => setConfirmDialog(null)}
         />
       )}
 
@@ -1597,6 +2215,7 @@ const Row = ({
   handleDefinition,
   handleSuggest,
   setExpandedRowHeight,
+  layoutKey,
   books,
 }) => {
   const item = filtered[index];
@@ -1606,6 +2225,7 @@ const Row = ({
     <TranslationRow
       rowStyle={style}
       onHeight={setExpandedRowHeight}
+      layoutKey={layoutKey}
       item={item}
       bookName={books?.find(({ root }) => rowInScope(item.key, root))?.name}
       isSelected={isSelected}
@@ -1622,12 +2242,12 @@ const Row = ({
       isSuggesting={suggestingKey === item.key}
       focusRequestRef={focusRequestRef}
       cursorPositionRef={cursorPositionRef}
-      onSelect={() => handleSelect(item.key)}
-      onTranslate={(newValue) => handleTranslationChange(item.originalIndex, newValue)}
-      onConfirmToggle={() => handleConfirmToggle(item.key)}
-      onToggleSync={() => handleToggleSync(item.original)}
-      onCopy={() => handleCopy(item.original)}
-      onDefinition={() => handleDefinition(item)}
+      onSelect={handleSelect}
+      onTranslate={handleTranslationChange}
+      onConfirmToggle={handleConfirmToggle}
+      onToggleSync={handleToggleSync}
+      onCopy={handleCopy}
+      onDefinition={handleDefinition}
       onSuggest={handleSuggest}
     />
   );

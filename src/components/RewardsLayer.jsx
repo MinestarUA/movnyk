@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 // Purely decorative overlay for rewards mode. Everything is pointer-events: none and
 // sits below dialogs; each effect switches on at its level (see getReward in rewards.js).
@@ -25,14 +25,28 @@ export default function RewardsLayer({ level }) {
   const butterflyRef = useRef(null);
   const ringRef = useRef(null);
   const levelRef = useRef(level);
+  const startLoopRef = useRef(null);
+  const [reducedMotion, setReducedMotion] = useState(prefersReducedMotion);
+
+  useEffect(() => {
+    const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!media) return undefined;
+    const onChange = (e) => setReducedMotion(e.matches);
+    media.addEventListener?.("change", onChange);
+    return () => media.removeEventListener?.("change", onChange);
+  }, []);
 
   useEffect(() => {
     levelRef.current = level;
+    if (level >= 4) startLoopRef.current?.();
   }, [level]);
 
+  const active = !reducedMotion && level >= 2;
+
   useEffect(() => {
-    if (prefersReducedMotion()) return undefined;
+    if (!active) return undefined;
     const canvas = canvasRef.current;
+    if (!canvas) return undefined;
     const ctx = canvas.getContext("2d");
     let w = 0;
     let h = 0;
@@ -44,6 +58,13 @@ export default function RewardsLayer({ level }) {
     const mouse = { x: -100, y: -100 };
     const follower = { bx: -100, by: -100, rx: -100, ry: -100 };
     let particles = [];
+
+    const startLoop = () => {
+      if (!rafId && !document.hidden) {
+        rafId = requestAnimationFrame(frame);
+      }
+    };
+    startLoopRef.current = startLoop;
 
     const resize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -85,14 +106,27 @@ export default function RewardsLayer({ level }) {
           vx: rand(-0.6, 0.6), vy: rand(-0.6, 0.6),
           life: 0, max: 28, size: rand(1.5, 3.2), color: pick(PALETTE),
         });
+        startLoop();
       }
     };
 
     const onClick = (e) => {
+      let spawned = false;
       if (levelRef.current >= 3) {
         particles.push({ kind: "ripple", x: e.clientX, y: e.clientY, life: 0, max: 32, size: 6, color: "#b25ef0" });
+        spawned = true;
       }
-      if (levelRef.current >= 13) burst(e.clientX, e.clientY, 14, "confetti");
+      if (levelRef.current >= 13) {
+        burst(e.clientX, e.clientY, 14, "confetti");
+        spawned = true;
+      }
+      if (spawned) startLoop();
+    };
+
+    const onVisibilityChange = () => {
+      if (!document.hidden && (levelRef.current >= 4 || particles.length > 0)) {
+        startLoop();
+      }
     };
 
     const drawParticle = (p) => {
@@ -134,18 +168,21 @@ export default function RewardsLayer({ level }) {
         });
       }
       if (lv >= 7) {
+        ctx.fillStyle = "#d6ff6e";
         a.fireflies.forEach((f) => {
           f.a += rand(-0.15, 0.15);
           f.x = (f.x + Math.cos(f.a) * 0.4 + w) % w;
           f.y = (f.y + Math.sin(f.a) * 0.4 + h) % h;
-          ctx.globalAlpha = 0.25 + 0.35 * (0.5 + 0.5 * Math.sin(time / 500 + f.phase));
-          ctx.fillStyle = "#d6ff6e";
-          ctx.shadowColor = "#d6ff6e";
-          ctx.shadowBlur = 8;
+          const alpha = 0.25 + 0.35 * (0.5 + 0.5 * Math.sin(time / 500 + f.phase));
+          // Two-pass circle avoids per-particle shadowBlur thrashing.
+          ctx.globalAlpha = alpha * 0.28;
+          ctx.beginPath();
+          ctx.arc(f.x, f.y, 6, 0, 6.28);
+          ctx.fill();
+          ctx.globalAlpha = alpha;
           ctx.beginPath();
           ctx.arc(f.x, f.y, 2, 0, 6.28);
           ctx.fill();
-          ctx.shadowBlur = 0;
         });
       }
       if (lv >= 12) {
@@ -185,8 +222,8 @@ export default function RewardsLayer({ level }) {
       }
     };
 
-    const frame = (time) => {
-      rafId = requestAnimationFrame(frame);
+    function frame(time) {
+      rafId = 0;
       if (document.hidden) return;
       const lv = levelRef.current;
       ctx.clearRect(0, 0, w, h);
@@ -226,31 +263,41 @@ export default function RewardsLayer({ level }) {
       ctx.globalAlpha = 1;
 
       // Butterfly and ring lag behind the cursor for a soft follow effect.
-      follower.bx += (mouse.x - follower.bx) * 0.04;
-      follower.by += (mouse.y - follower.by) * 0.04;
-      follower.rx += (mouse.x - follower.rx) * 0.18;
-      follower.ry += (mouse.y - follower.ry) * 0.18;
-      if (butterflyRef.current) {
-        const flap = Math.sin(time / 90) * 6;
-        butterflyRef.current.style.transform = `translate(${follower.bx + 14}px, ${follower.by + 14 + flap}px)`;
+      if (lv >= 9 || lv >= 18) {
+        follower.bx += (mouse.x - follower.bx) * 0.04;
+        follower.by += (mouse.y - follower.by) * 0.04;
+        follower.rx += (mouse.x - follower.rx) * 0.18;
+        follower.ry += (mouse.y - follower.ry) * 0.18;
+        if (butterflyRef.current) {
+          const flap = Math.sin(time / 90) * 6;
+          butterflyRef.current.style.transform = `translate(${follower.bx + 14}px, ${follower.by + 14 + flap}px)`;
+        }
+        if (ringRef.current) {
+          ringRef.current.style.transform = `translate(${follower.rx - 14}px, ${follower.ry - 14}px)`;
+        }
       }
-      if (ringRef.current) {
-        ringRef.current.style.transform = `translate(${follower.rx - 14}px, ${follower.ry - 14}px)`;
+
+      if (lv >= 4 || particles.length > 0) {
+        rafId = requestAnimationFrame(frame);
       }
-    };
+    }
 
     resize();
     window.addEventListener("resize", resize);
     window.addEventListener("mousemove", onMove, { passive: true });
     window.addEventListener("click", onClick, { passive: true });
-    rafId = requestAnimationFrame(frame);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    if (levelRef.current >= 4) startLoop();
     return () => {
-      cancelAnimationFrame(rafId);
+      startLoopRef.current = null;
+      if (rafId) cancelAnimationFrame(rafId);
+      ctx.clearRect(0, 0, w, h);
       window.removeEventListener("resize", resize);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("click", onClick);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, []);
+  }, [active]);
 
   return (
     <div className="rw-layer" aria-hidden="true">
@@ -260,7 +307,7 @@ export default function RewardsLayer({ level }) {
       {level >= 29 && <div className="rw-rays" />}
       {level >= 11 && <div className={`rw-topline ${level >= 16 ? "rw-topline-rainbow" : ""}`} />}
       {level >= 19 && <div className="rw-moon">🌙</div>}
-      <canvas ref={canvasRef} className="rw-canvas" />
+      {!reducedMotion && <canvas ref={canvasRef} className="rw-canvas" />}
       {level >= 1 && (
         <div className="rw-pet rw-duck">
           {level >= 21 && <span className="rw-crown">👑</span>}
@@ -269,8 +316,12 @@ export default function RewardsLayer({ level }) {
       )}
       {level >= 23 && <div className="rw-pet rw-duckling">🐥</div>}
       {level >= 15 && <div className="rw-pet rw-pig">🐷</div>}
-      {level >= 9 && <div ref={butterflyRef} className="rw-follow">🦋</div>}
-      {level >= 18 && <div ref={ringRef} className="rw-ring" />}
+      {!reducedMotion && level >= 9 && (
+        <div ref={butterflyRef} className="rw-follow" style={{ transform: "translate(-100px, -100px)" }}>🦋</div>
+      )}
+      {!reducedMotion && level >= 18 && (
+        <div ref={ringRef} className="rw-ring" style={{ transform: "translate(-100px, -100px)" }} />
+      )}
     </div>
   );
 }

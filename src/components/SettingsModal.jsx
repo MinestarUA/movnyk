@@ -26,6 +26,7 @@ const SettingsModal = ({ settings, detectedSyntaxIds = [], onSave, onClose }) =>
     Boolean(settings.model && !GEMINI_MODELS.some((m) => m.id === settings.model))
   );
   const [deeplApiKey, setDeeplApiKey] = useState(settings.deeplApiKey ?? "");
+  const [glossary, setGlossary] = useState(settings.glossary ?? "");
 
   const [syncIdenticalTranslations, setSyncIdenticalTranslations] = useState(
     settings.syncIdenticalTranslations !== false
@@ -43,10 +44,24 @@ const SettingsModal = ({ settings, detectedSyntaxIds = [], onSave, onClose }) =>
     settings.searchPrompts ?? DEFAULT_SEARCH_PROMPTS
   );
   const [showKey, setShowKey] = useState(false);
+  const tabRefs = useRef({});
 
   // Testing connection state
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null); // { ok: boolean, message: string }
+
+  const handleTabKeyDown = (e, index) => {
+    let nextIndex = null;
+    if (e.key === "ArrowRight") nextIndex = (index + 1) % TABS.length;
+    else if (e.key === "ArrowLeft") nextIndex = (index - 1 + TABS.length) % TABS.length;
+    else if (e.key === "Home") nextIndex = 0;
+    else if (e.key === "End") nextIndex = TABS.length - 1;
+    if (nextIndex === null) return;
+    e.preventDefault();
+    const nextTab = TABS[nextIndex];
+    setActiveTab(nextTab.id);
+    tabRefs.current[nextTab.id]?.focus();
+  };
 
   const handleFetchModels = async () => {
     if (!apiKey.trim()) return;
@@ -55,6 +70,7 @@ const SettingsModal = ({ settings, detectedSyntaxIds = [], onSave, onClose }) =>
       const fetched = await fetchAvailableGeminiModels(apiKey);
       if (fetched.length > 0) {
         setModelsList(fetched);
+        setCustomModelMode(false);
         if (!fetched.some((m) => m.id === model)) {
           setModel(fetched[0].id);
         }
@@ -103,6 +119,7 @@ const SettingsModal = ({ settings, detectedSyntaxIds = [], onSave, onClose }) =>
     apiKey: apiKey.trim(),
     model,
     deeplApiKey: deeplApiKey.trim(),
+    glossary,
     syncIdenticalTranslations,
     qaChecksEnabled,
     unconfirmOnEdit,
@@ -170,15 +187,22 @@ const SettingsModal = ({ settings, detectedSyntaxIds = [], onSave, onClose }) =>
           aria-label="Розділи налаштувань"
           className="mb-5 grid grid-cols-3 gap-1 rounded-xl border border-base-content/10 bg-base-100/70 p-1"
         >
-          {TABS.map((tab) => {
+          {TABS.map((tab, index) => {
             const isActive = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
+                ref={(el) => {
+                  tabRefs.current[tab.id] = el;
+                }}
+                id={`settings-tab-${tab.id}`}
                 type="button"
                 role="tab"
                 aria-selected={isActive}
+                aria-controls={`settings-tabpanel-${tab.id}`}
+                tabIndex={isActive ? 0 : -1}
                 onClick={() => setActiveTab(tab.id)}
+                onKeyDown={(e) => handleTabKeyDown(e, index)}
                 className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-pink ${
                   isActive
                     ? "bg-base-300 text-base-content shadow-sm"
@@ -196,16 +220,22 @@ const SettingsModal = ({ settings, detectedSyntaxIds = [], onSave, onClose }) =>
 
         {/* Tab 1: AI & Translation */}
         {activeTab === "ai" && (
-          <div className="space-y-5">
+          <div
+            role="tabpanel"
+            id="settings-tabpanel-ai"
+            aria-labelledby="settings-tab-ai"
+            className="space-y-5"
+          >
             <div>
-              <label className="mb-2 block text-sm font-semibold">
+              <span id="ai-provider-label" className="mb-2 block text-sm font-semibold">
                 Сервіс автоматичного перекладу (ШІ)
-              </label>
-              <div className="grid grid-cols-2 gap-2">
+              </span>
+              <div role="group" aria-labelledby="ai-provider-label" className="grid grid-cols-2 gap-2">
                 {AI_PROVIDERS.map((p) => (
                   <button
                     key={p.id}
                     type="button"
+                    aria-pressed={aiProvider === p.id}
                     className={`btn btn-sm ${
                       aiProvider === p.id ? "btn-primary font-bold" : "btn-neutral"
                     }`}
@@ -290,7 +320,17 @@ const SettingsModal = ({ settings, detectedSyntaxIds = [], onSave, onClose }) =>
                       <button
                         type="button"
                         className="btn btn-xs btn-ghost text-xs opacity-75 hover:opacity-100"
-                        onClick={() => setCustomModelMode((v) => !v)}
+                        onClick={() => {
+                          if (customModelMode) {
+                            setCustomModelMode(false);
+                            if (!modelsList.some((m) => m.id === model) && modelsList.length > 0) {
+                              setModel(modelsList[0].id);
+                              setTestResult(null);
+                            }
+                          } else {
+                            setCustomModelMode(true);
+                          }
+                        }}
                       >
                         {customModelMode ? "Список" : "Власна назва"}
                       </button>
@@ -425,6 +465,29 @@ const SettingsModal = ({ settings, detectedSyntaxIds = [], onSave, onClose }) =>
               )}
             </div>
 
+            {/* Project Glossary */}
+            <div className="space-y-2 border-t border-base-content/10 pt-4">
+              <label className="flex flex-col gap-1" htmlFor="project-glossary">
+                <span className="text-sm font-semibold">Глосарій проєкту</span>
+                <span className="text-xs text-base-content/60">
+                  По одній парі на рядок у форматі{" "}
+                  <code className="rounded bg-base-300 px-1 py-0.5 text-[11px]">English = Українська</code>
+                  {" "}(або{" "}
+                  <code className="rounded bg-base-300 px-1 py-0.5 text-[11px]">=&gt;</code>). Рядки з{" "}
+                  <code className="rounded bg-base-300 px-1 py-0.5 text-[11px]">#</code> ігноруються.
+                </span>
+              </label>
+              <textarea
+                id="project-glossary"
+                className="textarea textarea-bordered textarea-sm font-mono text-xs"
+                rows={4}
+                value={glossary}
+                onChange={(e) => setGlossary(e.target.value)}
+                placeholder={"# Приклад\nIron Ingot = Залізний злиток\nCreeper = Кріпер"}
+                spellCheck={false}
+              />
+            </div>
+
             {/* Google AI search prompts */}
             <div className="space-y-3 border-t border-base-content/10 pt-4">
               <div className="flex items-center justify-between">
@@ -467,7 +530,12 @@ const SettingsModal = ({ settings, detectedSyntaxIds = [], onSave, onClose }) =>
 
         {/* Tab 2: Editor Settings */}
         {activeTab === "editor" && (
-          <div className="space-y-3.5">
+          <div
+            role="tabpanel"
+            id="settings-tabpanel-editor"
+            aria-labelledby="settings-tab-editor"
+            className="space-y-3.5"
+          >
             <div className="rounded-xl border border-base-content/10 bg-base-300/35 p-4 space-y-3.5">
               <div>
                 <label className="label cursor-pointer justify-start gap-3 py-0">
@@ -565,7 +633,12 @@ const SettingsModal = ({ settings, detectedSyntaxIds = [], onSave, onClose }) =>
 
         {/* Tab 3: Syntax Extensions */}
         {activeTab === "syntax" && (
-          <div className="space-y-4">
+          <div
+            role="tabpanel"
+            id="settings-tabpanel-syntax"
+            aria-labelledby="settings-tab-syntax"
+            className="space-y-4"
+          >
             <p className="text-xs leading-relaxed text-base-content/65">
               Підсвічування та перевірка розмітки окремих модів. Вимкнені, доки ви їх не ввімкнете або не спрацює автовизначення.
             </p>

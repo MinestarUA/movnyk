@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback } from "react";
+import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { compileQuery, itemMatches } from "../lib/searching";
 import CloseButton from "./CloseButton";
 import FormattedText from "./FormattedText";
@@ -32,6 +32,7 @@ const ProjectReferenceDrawer = ({
   onQueryChange,
 }) => {
   const [copiedKey, setCopiedKey] = useState(null);
+  const copiedTimerRef = useRef(null);
   // The input mounts and unmounts with the drawer, so the parent's ref is set
   // from the input itself rather than once at mount, when it is still null.
   const setInputRef = useCallback(
@@ -41,10 +42,12 @@ const ProjectReferenceDrawer = ({
     [referenceInputRef]
   );
 
+  useEffect(() => () => clearTimeout(copiedTimerRef.current), []);
+
   useEffect(() => {
-    if (isOpen) {
-      setTimeout(() => referenceInputRef.current?.focus(), 50);
-    }
+    if (!isOpen) return undefined;
+    const id = setTimeout(() => referenceInputRef.current?.focus(), 50);
+    return () => clearTimeout(id);
   }, [isOpen, referenceInputRef]);
 
   const { re: queryRe } = useMemo(
@@ -67,11 +70,13 @@ const ProjectReferenceDrawer = ({
   const handleCopy = (text, id) => {
     navigator.clipboard?.writeText(text);
     setCopiedKey(id);
-    setTimeout(() => setCopiedKey(null), 1500);
+    clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = setTimeout(() => setCopiedKey(null), 1500);
   };
 
   return (
     <aside
+      data-reference-drawer="true"
       className="z-[5] flex h-full w-80 md:w-96 shrink-0 flex-col overflow-hidden border-l border-base-content/15 bg-base-200/75 p-3.5 shadow-[-4px_0_16px_rgba(0,0,0,0.25)] backdrop-blur-[14px]"
       style={{ boxSizing: "border-box" }}
     >

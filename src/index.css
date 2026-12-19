@@ -106,10 +106,11 @@ body {
 .qa-tip::after {
   content: attr(data-tip);
   position: absolute;
-  bottom: calc(100% + 6px);
-  left: 0;
-  z-index: 20;
-  max-width: 280px;
+  top: calc(100% + 6px);
+  right: 0;
+  left: auto;
+  z-index: 40;
+  max-width: min(280px, 60vw);
   width: max-content;
   padding: 4px 8px;
   border-radius: var(--radius-md);
@@ -449,12 +450,16 @@ body {
   .rw-daynight,
   .rw-rays,
   .rw-topline,
+  .rw-pet,
   .rw-p27 .rw-title,
   .lvl-particle,
   .lvl-emoji,
-  .lvl-backdrop::before {
+  .lvl-burst-rays::before {
     animation: none;
   }
+  .rw-duck { left: 12px; }
+  .rw-duckling { left: 38px; }
+  .rw-pig { left: 58px; }
   .lvl-particles { display: none; }
 }
 
@@ -521,4 +526,19 @@ body {
 }
 @media (prefers-reduced-motion: reduce) {
   .goose-run { animation: none; left: 20px; }
+}
+
+/* ---------- Walking cat progress indicator ---------- */
+@keyframes cat-hop { 0%, 100% { transform: translateY(0); } 40% { transform: translateY(-4px); } }
+@keyframes cat-bounce { 0%, 100% { transform: translateY(0); } 30% { transform: translateY(-5px); } 60% { transform: translateY(-1px); } }
+@keyframes leg-swing-a { 0%, 100% { transform: rotate(14deg); } 50% { transform: rotate(-14deg); } }
+@keyframes leg-swing-b { 0%, 100% { transform: rotate(-14deg); } 50% { transform: rotate(14deg); } }
+.cat--hop { animation: cat-hop 0.42s ease; }
+.cat--happy { animation: cat-bounce 0.5s ease; }
+.cat--walk .leg-a { animation: leg-swing-a 0.21s linear 2; transform-origin: top; transform-box: fill-box; }
+.cat--walk .leg-b { animation: leg-swing-b 0.21s linear 2; transform-origin: top; transform-box: fill-box; }
+@media (prefers-reduced-motion: reduce) {
+  .cat { transition: none !important; }
+  .cat--hop, .cat--happy { animation: none !important; }
+  .cat--walk .leg-a, .cat--walk .leg-b { animation: none !important; }
 }

@@ -1,6 +1,6 @@
-import { createContext, useContext, useCallback, useRef, useState } from "react";
+import { createContext, useContext, useCallback, useEffect, useRef, useState } from "react";
 
-const ToastContext = createContext(() => {});
+const ToastContext = createContext(() => () => {});
 
 // eslint-disable-next-line react-refresh/only-export-components
 export const useToast = () => useContext(ToastContext);
@@ -59,17 +59,34 @@ const ToastIcon = ({ type }) => {
 export const ToastProvider = ({ children }) => {
   const [toasts, setToasts] = useState([]);
   const idRef = useRef(0);
+  const timersRef = useRef(new Map());
 
   const remove = useCallback((id) => {
+    const timer = timersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      timersRef.current.delete(id);
+    }
     setToasts((current) => current.filter((toast) => toast.id !== id));
+  }, []);
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
   }, []);
 
   const notify = useCallback(
     (message, type = "info", duration = 4000, action = null) => {
       const id = (idRef.current += 1);
       setToasts((current) => [...current, { id, message, type, action }]);
-      window.setTimeout(() => remove(id), duration);
-      return id;
+      const timer = window.setTimeout(() => remove(id), duration);
+      timersRef.current.set(id, timer);
+      return () => remove(id);
     },
     [remove]
   );

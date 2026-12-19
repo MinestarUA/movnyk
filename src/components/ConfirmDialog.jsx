@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useId, useRef } from "react";
 import CloseButton from "./CloseButton";
 import useModalDialog from "./useModalDialog";
 
@@ -12,6 +12,8 @@ const ConfirmDialog = ({
   onCancel,
 }) => {
   const dialogRef = useRef(null);
+  const titleId = useId();
+  const messageId = useId();
   useModalDialog(dialogRef, onCancel);
 
   const confirmBtnClass = tone === "error" ? "btn btn-sm btn-error" : "btn btn-sm btn-primary";
@@ -21,8 +23,8 @@ const ConfirmDialog = ({
       className="fixed inset-0 z-[4000] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm animate-fade-in"
       role="alertdialog"
       aria-modal="true"
-      aria-labelledby="confirm-dialog-title"
-      aria-describedby="confirm-dialog-message"
+      aria-labelledby={titleId}
+      aria-describedby={messageId}
       onClick={(e) => {
         e.stopPropagation();
         onCancel();
@@ -35,12 +37,12 @@ const ConfirmDialog = ({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-3 flex items-start justify-between gap-3">
-          <h3 id="confirm-dialog-title" className="text-base font-bold text-base-content">
+          <h3 id={titleId} className="text-base font-bold text-base-content">
             {title}
           </h3>
           <CloseButton onClick={onCancel} />
         </div>
-        <p id="confirm-dialog-message" className="text-sm leading-relaxed text-base-content/75">
+        <p id={messageId} className="text-sm leading-relaxed text-base-content/75">
           {message}
         </p>
         <div className="mt-6 flex justify-end gap-2">

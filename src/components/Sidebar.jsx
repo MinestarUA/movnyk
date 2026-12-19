@@ -23,6 +23,9 @@ const Sidebar = ({
   onLoadLang,
   onLoadArchive,
   onApplyNewOriginal,
+  onApplyOriginalFile,
+  unconfirmedFilteredCount = 0,
+  onBulkConfirm,
   skipApproved,
   onSkipApprovedChange,
   skipIdentical,
@@ -36,10 +39,39 @@ const Sidebar = ({
   aiState,
 }) => {
   const fileInputRef = useRef(null);
+  const originalFileInputRef = useRef(null);
   const toast = useToast();
 
   const handleLoadClick = () => {
     fileInputRef.current?.click();
+  };
+
+  const handleOriginalFileClick = () => {
+    originalFileInputRef.current?.click();
+  };
+
+  const handleOriginalFileChange = async (e) => {
+    const file = e.target.files[0];
+    e.target.value = null;
+    if (!file) return;
+    try {
+      if (/\.(jar)$/i.test(file.name)) {
+        const stats = await onApplyOriginalFile(file);
+        if (stats) toast(describeOriginalUpdate(stats), "success");
+      } else {
+        const text = await file.text();
+        const newOriginal = parseLangContent(text);
+        toast(describeOriginalUpdate(onApplyNewOriginal(newOriginal)), "success");
+      }
+    } catch (error) {
+      console.error("Error updating original from file:", error);
+      toast(
+        error?.message && /\.jar$/i.test(file.name)
+          ? error.message
+          : "Не вдалося обробити файл оригіналу. Переконайтеся, що це коректний JSON, .lang або .jar файл.",
+        "error"
+      );
+    }
   };
 
   const toastLoadResult = ({ applied, skipped }, extra = "") => {
@@ -151,6 +183,8 @@ const Sidebar = ({
 
   return (
     <aside
+      inert={!open}
+      aria-hidden={!open ? "true" : undefined}
       className={`relative z-10 h-full shrink-0 overflow-hidden bg-base-200/70 backdrop-blur-[14px] transition-[width,min-width] duration-200 ${
         open
           ? "w-[260px] min-w-[260px] border-l border-base-content/15 shadow-[-4px_0_16px_rgba(0,0,0,0.25)]"
@@ -194,6 +228,21 @@ const Sidebar = ({
           <div className="text-[10px] font-semibold uppercase tracking-widest text-gray-500">Затверджено</div>
         </div>
 
+        {onBulkConfirm && (
+          <button
+            type="button"
+            className={IMPORT_BTN}
+            onClick={onBulkConfirm}
+            disabled={running || unconfirmedFilteredCount === 0}
+            title="Затвердити всі заповнені незатверджені рядки у поточному списку"
+          >
+            <svg className="shrink-0" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+            Затвердити показані ({unconfirmedFilteredCount})
+          </button>
+        )}
+
         {keyReady &&
           (running ? (
             <div className="rounded-lg border border-primary/40 bg-base-100 p-3">
@@ -236,7 +285,8 @@ const Sidebar = ({
         <div className="flex flex-col gap-2">
           <div className={SECTION_LABEL}>Імпорт</div>
           <input type="file" ref={fileInputRef} className="hidden" onChange={handleFileChange} accept=".json,.lang,.zip,.jar" />
-          <button className={IMPORT_BTN} onClick={handleLoadClick} disabled={running}>
+          <input type="file" ref={originalFileInputRef} className="hidden" onChange={handleOriginalFileChange} accept=".json,.lang,.jar" />
+          <button type="button" className={IMPORT_BTN} onClick={handleLoadClick} disabled={running}>
             <svg className="shrink-0" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M12 3v12" />
               <path d="M7 8l5-5 5 5" />
@@ -244,7 +294,7 @@ const Sidebar = ({
             </svg>
             Приєднати Lang файл
           </button>
-          <button className={IMPORT_BTN} onClick={handlePasteLangClipboard} disabled={running}>
+          <button type="button" className={IMPORT_BTN} onClick={handlePasteLangClipboard} disabled={running}>
             <svg className="shrink-0" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <rect x="9" y="9" width="11" height="11" rx="2" />
               <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
@@ -253,6 +303,20 @@ const Sidebar = ({
           </button>
           <div className={DIVIDER} />
           <button
+            type="button"
+            className={IMPORT_BTN}
+            onClick={handleOriginalFileClick}
+            disabled={running}
+            aria-describedby="update-original-help"
+          >
+            <svg className="shrink-0" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <path d="M21 4v5h-5" />
+            </svg>
+            Оновити оригінал з файлу
+          </button>
+          <button
+            type="button"
             className={IMPORT_BTN}
             onClick={handlePasteOriginalClipboard}
             disabled={running}
@@ -265,7 +329,7 @@ const Sidebar = ({
             Приєднати та оновити оригінал (з буфера)
           </button>
           <p id="update-original-help" className="text-xs leading-snug text-gray-500">
-            Вставте новий оригінал (en_us.json) в буфер. Затвердження зі змінених рядків знімається, видалені лишаються в довіднику.
+            Виберіть файл (.json, .lang, .jar) або вставте новий оригінал в буфер. Затвердження зі змінених рядків знімається, видалені лишаються в довіднику.
           </p>
         </div>
 

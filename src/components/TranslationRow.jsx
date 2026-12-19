@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect, useLayoutEffect, useMemo, useCallback } from "react";
+import { memo, useRef, useState, useEffect, useLayoutEffect, useMemo, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { checkTranslationQA } from "../lib/qa";
 import { bookRowLabel, isBookKey } from "../lib/patchouli";
@@ -21,7 +21,7 @@ const ROW_RULE =
 // A fill preview is not a translation yet, so it must not read as one.
 const FILL_GHOST_STYLE = { opacity: 0.6, fontStyle: "italic" };
 
-export const GRID_COLUMNS = "26px minmax(240px,1.3fr) minmax(240px,1.4fr) 140px";
+export const GRID_COLUMNS = "26px minmax(160px,1.3fr) minmax(160px,1.4fr) 128px";
 
 // Renders text with search query highlighting
 const HighlightedText = ({ text, queryRe }) => {
@@ -239,6 +239,12 @@ const BoltIcon = ({ size = 10 }) => (
   </svg>
 );
 
+const STATUS_LABELS = {
+  confirmed: "Затверджено",
+  pending: "Незатверджено",
+  empty: "Не перекладено",
+};
+
 const statusDotStyle = (status) => {
   const base = { width: "8px", height: "8px", borderRadius: "50%", display: "block" };
   if (status === "confirmed")
@@ -271,6 +277,7 @@ const TranslationRow = ({
   onDefinition,
   onSuggest,
   onHeight,
+  layoutKey,
   isSuggesting = false,
   showQaDetails = false,
 }) => {
@@ -279,6 +286,7 @@ const TranslationRow = ({
   const [copied, setCopied] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
   const copiedTimer = useRef(null);
+  const copiedKeyTimer = useRef(null);
   const [wordAutocompleteContext, setWordAutocompleteContext] = useState(null);
   const [activeWordSuggestionIndex, setActiveWordSuggestionIndex] = useState(0);
   const [wordAutocompletePosition, setWordAutocompletePosition] = useState(null);
@@ -412,7 +420,7 @@ const TranslationRow = ({
       const nextValue =
         textarea.value.slice(0, context.start) + insertedWord + textarea.value.slice(context.end);
       const caret = context.start + insertedWord.length;
-      onTranslate(nextValue);
+      onTranslate(item.originalIndex, nextValue);
       if (cursorPositionRef) {
         cursorPositionRef.current = { key: item.key, start: caret, end: caret };
       }
@@ -424,7 +432,7 @@ const TranslationRow = ({
         currentTextarea.setSelectionRange(caret, caret);
       });
     },
-    [cursorPositionRef, item.key, onTranslate]
+    [cursorPositionRef, item.key, item.originalIndex, onTranslate]
   );
 
   const handleWordAutocompleteKeyDown = useCallback(
@@ -495,12 +503,20 @@ const TranslationRow = ({
   useEffect(() => {
     if (!wordAutocompleteOpen) return undefined;
 
-    const updatePosition = () => updateWordAutocompletePosition();
-    window.addEventListener("resize", updatePosition);
-    window.addEventListener("scroll", updatePosition, true);
+    let rafId = null;
+    const scheduleUpdate = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        updateWordAutocompletePosition();
+      });
+    };
+    window.addEventListener("resize", scheduleUpdate);
+    window.addEventListener("scroll", scheduleUpdate, true);
     return () => {
-      window.removeEventListener("resize", updatePosition);
-      window.removeEventListener("scroll", updatePosition, true);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", scheduleUpdate);
+      window.removeEventListener("scroll", scheduleUpdate, true);
     };
   }, [updateWordAutocompletePosition, wordAutocompleteOpen]);
 
@@ -524,7 +540,7 @@ const TranslationRow = ({
   ]);
 
   const handleCopyClick = () => {
-    onCopy();
+    onCopy(item.original);
     setCopied(true);
     clearTimeout(copiedTimer.current);
     copiedTimer.current = setTimeout(() => setCopied(false), 1500);
@@ -534,15 +550,19 @@ const TranslationRow = ({
     e.stopPropagation();
     navigator.clipboard?.writeText(item.key);
     setCopiedKey(true);
-    setTimeout(() => setCopiedKey(false), 1500);
+    clearTimeout(copiedKeyTimer.current);
+    copiedKeyTimer.current = setTimeout(() => setCopiedKey(false), 1500);
   };
 
   const handleToggleSync = (e) => {
     e.stopPropagation();
-    onToggleSync?.();
+    onToggleSync?.(item.original);
   };
 
-  useEffect(() => () => clearTimeout(copiedTimer.current), []);
+  useEffect(() => () => {
+    clearTimeout(copiedTimer.current);
+    clearTimeout(copiedKeyTimer.current);
+  }, []);
 
   useEffect(() => {
     if (isSelected && focusRequestRef?.current) {
@@ -584,12 +604,16 @@ const TranslationRow = ({
   const minTextareaHeight = qaIssues.length > 0 ? TEXTAREA_WITH_QA_HEIGHT : ACTION_STACK_HEIGHT;
   const qaDetailsListId = `qa-details-${encodeURIComponent(item.key)}`;
 
-  useLayoutEffect(() => {
+  const resizeTextarea = useCallback(() => {
     const el = textareaRef.current;
     if (!isSelected || !el) return;
     el.style.height = "auto";
     el.style.height = `${Math.max(el.scrollHeight, minTextareaHeight)}px`;
-  }, [isSelected, item.key, item.translated, minTextareaHeight]);
+  }, [isSelected, minTextareaHeight]);
+
+  useLayoutEffect(() => {
+    resizeTextarea();
+  }, [resizeTextarea, item.key, item.translated, layoutKey]);
 
   useLayoutEffect(() => {
     const el = textareaRef.current;
@@ -610,14 +634,14 @@ const TranslationRow = ({
   const handleInsertToken = (tokenValue) => {
     const el = textareaRef.current;
     if (!el) {
-      onTranslate((item.translated || "") + tokenValue);
+      onTranslate(item.originalIndex, (item.translated || "") + tokenValue);
       return;
     }
     const start = el.selectionStart ?? el.value.length;
     const end = el.selectionEnd ?? el.value.length;
     const val = el.value || "";
     const next = val.slice(0, start) + tokenValue + val.slice(end);
-    onTranslate(next);
+    onTranslate(item.originalIndex, next);
     setTimeout(() => {
       el.focus();
       const newPos = start + tokenValue.length;
@@ -646,7 +670,7 @@ const TranslationRow = ({
         end: selectionEnd,
       };
     }
-    onTranslate(value);
+    onTranslate(item.originalIndex, value);
     requestAnimationFrame(() => {
       if (textareaRef.current) {
         textareaRef.current.focus();
@@ -682,8 +706,34 @@ const TranslationRow = ({
   // Report the expanded row's real height before paint, after the textarea has
   // been sized above, so the list never lays out a stale height for this row.
   useLayoutEffect(() => {
-    if (expanded && rowRef.current && onHeight) onHeight(rowRef.current.offsetHeight);
-  }, [expanded, item.key, item.original, item.translated, preview, qaIssues, showQaDetails, onHeight]);
+    if (expanded && rowRef.current && onHeight) {
+      const nextHeight = rowRef.current.offsetHeight;
+      if (nextHeight > 0) onHeight(nextHeight);
+    }
+  }, [expanded, item.key, item.original, item.translated, preview, qaIssues, showQaDetails, layoutKey, onHeight]);
+
+  // Re-measure the expanded row when its width changes (window resize, sidebar
+  // or reference drawer toggle, font load, wrapping changes).
+  useEffect(() => {
+    if (!expanded || typeof ResizeObserver === "undefined") return undefined;
+    const rowEl = rowRef.current;
+    if (!rowEl) return undefined;
+    let rafId = null;
+    const observer = new ResizeObserver(() => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        resizeTextarea();
+        const nextHeight = rowEl.offsetHeight;
+        if (onHeight && nextHeight > 0) onHeight(nextHeight);
+      });
+    });
+    observer.observe(rowEl);
+    return () => {
+      observer.disconnect();
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [expanded, resizeTextarea, onHeight]);
 
   const outerStyle = {
     ...rowStyle,
@@ -757,10 +807,15 @@ const TranslationRow = ({
       : null;
 
   return (
-    <div ref={rowRef} className={!expanded ? "row-collapsed" : undefined} style={outerStyle} onClick={onSelect}>
+    <div ref={rowRef} className={!expanded ? "row-collapsed" : undefined} style={outerStyle} onClick={() => onSelect(item.key)}>
       {/* 1. Status Dot */}
       <div style={{ display: "flex", alignItems: expanded ? "flex-start" : "center", paddingTop: expanded ? "4px" : 0 }}>
-        <span style={statusDotStyle(status)} />
+        <span
+          role="img"
+          aria-label={STATUS_LABELS[status]}
+          title={STATUS_LABELS[status]}
+          style={statusDotStyle(status)}
+        />
       </div>
 
       {/* 2. Source Column: Original String on top, Key underneath (Compact 2-row layout) */}
@@ -888,7 +943,7 @@ const TranslationRow = ({
                   }
                   onKeyDown={handleTextareaKeyDown}
                   onChange={(e) => {
-                    onTranslate(e.target.value);
+                    onTranslate(item.originalIndex, e.target.value);
                     if (cursorPositionRef) {
                       cursorPositionRef.current = {
                         key: item.key,
@@ -933,7 +988,7 @@ const TranslationRow = ({
                     refreshWordAutocomplete(e.target);
                   }}
                   onFocus={(e) => {
-                    onSelect();
+                    onSelect(item.key);
                     if (cursorPositionRef) {
                       cursorPositionRef.current = {
                         key: item.key,
@@ -1005,7 +1060,7 @@ const TranslationRow = ({
                                 e.stopPropagation();
                                 const fixed = issue.fix(item.translated);
                                 if (fixed !== item.translated) {
-                                  onTranslate(fixed);
+                                  onTranslate(item.originalIndex, fixed);
                                 }
                               }}
                               className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-base-100/70 hover:bg-base-100 hover:scale-105 active:scale-95 transition-all cursor-pointer border border-current/20 shadow-xs"
@@ -1114,7 +1169,7 @@ const TranslationRow = ({
             className={`btn btn-sm text-xs ${
               item.confirmed ? "btn-success" : "btn-primary"
             }`}
-            onClick={onConfirmToggle}
+            onClick={() => onConfirmToggle(item.key)}
             disabled={!hasDraft}
             title={item.confirmed ? "Зняти затвердження" : "Затвердити переклад"}
           >
@@ -1136,7 +1191,7 @@ const TranslationRow = ({
             <button
               type="button"
               className="btn btn-sm btn-ghost text-xs opacity-70 hover:opacity-100"
-              onClick={onDefinition}
+              onClick={() => onDefinition(item)}
               title="Пошук перекладу в Google"
             >
               <SearchIcon size={13} />
@@ -1153,6 +1208,7 @@ const TranslationRow = ({
               onClick={() => onSuggest(item)}
               disabled={isSuggesting}
               title="Запропонувати ШІ-переклад"
+              aria-label="Запропонувати ШІ-переклад"
             >
               {isSuggesting ? (
                 <span className="loading loading-spinner loading-xs" aria-hidden="true" />
@@ -1166,9 +1222,10 @@ const TranslationRow = ({
             className={`btn btn-xs ${
               item.confirmed ? "btn-success" : "btn-ghost text-base-content/50"
             }`}
-            onClick={onConfirmToggle}
+            onClick={() => onConfirmToggle(item.key)}
             disabled={!hasDraft}
             title={item.confirmed ? "Зняти затвердження" : "Затвердити переклад"}
+            aria-label={item.confirmed ? "Зняти затвердження" : "Затвердити переклад"}
           >
             <CheckIcon size={13} />
           </button>
@@ -1177,6 +1234,7 @@ const TranslationRow = ({
             className="btn btn-xs btn-ghost text-base-content/50"
             onClick={handleCopyClick}
             title={copied ? "Скопійовано" : "Копіювати оригінал"}
+            aria-label={copied ? "Скопійовано" : "Копіювати оригінал"}
           >
             {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
           </button>
@@ -1194,4 +1252,55 @@ const TEXTAREA_WITH_QA_HEIGHT = 110;
 export const ROW_COLLAPSED = 52;
 export const ROW_EXPANDED = 168;
 
-export default TranslationRow;
+const isSameStyle = (a, b) => {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+};
+
+const isSameItem = (a, b) =>
+  a === b ||
+  (Boolean(a && b) &&
+    a.key === b.key &&
+    a.original === b.original &&
+    a.translated === b.translated &&
+    a.confirmed === b.confirmed &&
+    a.unsynced === b.unsynced &&
+    a.pinned === b.pinned &&
+    a.originalIndex === b.originalIndex);
+
+const areRowPropsEqual = (prev, next) =>
+  isSameItem(prev.item, next.item) &&
+  isSameStyle(prev.rowStyle, next.rowStyle) &&
+  prev.bookName === next.bookName &&
+  prev.isSelected === next.isSelected &&
+  prev.showQaDetails === next.showQaDetails &&
+  prev.queryRe === next.queryRe &&
+  prev.replacePreview === next.replacePreview &&
+  prev.syntax === next.syntax &&
+  prev.qaEnabled === next.qaEnabled &&
+  prev.wordAutocompleteEnabled === next.wordAutocompleteEnabled &&
+  prev.wordAutocompleteWords === next.wordAutocompleteWords &&
+  prev.wordAutocompleteKeyHandlerRef === next.wordAutocompleteKeyHandlerRef &&
+  prev.focusRequestRef === next.focusRequestRef &&
+  prev.cursorPositionRef === next.cursorPositionRef &&
+  prev.duplicateCount === next.duplicateCount &&
+  prev.isSynced === next.isSynced &&
+  prev.isSuggesting === next.isSuggesting &&
+  prev.layoutKey === next.layoutKey &&
+  prev.onSelect === next.onSelect &&
+  prev.onTranslate === next.onTranslate &&
+  prev.onConfirmToggle === next.onConfirmToggle &&
+  prev.onToggleSync === next.onToggleSync &&
+  prev.onCopy === next.onCopy &&
+  prev.onDefinition === next.onDefinition &&
+  prev.onSuggest === next.onSuggest &&
+  prev.onHeight === next.onHeight;
+
+export default memo(TranslationRow, areRowPropsEqual);

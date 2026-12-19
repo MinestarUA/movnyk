@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { LEVEL_COUNT, getReward, percentLeft } from "../lib/rewards";
+import useModalDialog from "./useModalDialog";
 
 const PARTICLE_COUNT = 36;
 
@@ -43,7 +44,16 @@ export default function LevelUpScreen({ level, queuedCount, confirmed, total, on
   const reward = getReward(level);
   const left = percentLeft(confirmed, total);
   const particles = useMemo(() => buildParticles(reward), [reward]);
+  const dialogRef = useRef(null);
   const openedAt = useRef(0);
+
+  // Guard Escape against the keypress that triggered the level-up.
+  const handleEscape = useCallback(() => {
+    if (performance.now() - openedAt.current < 700) return;
+    onDismiss();
+  }, [onDismiss]);
+
+  useModalDialog(dialogRef, handleEscape);
 
   useEffect(() => {
     openedAt.current = performance.now();
@@ -51,7 +61,12 @@ export default function LevelUpScreen({ level, queuedCount, confirmed, total, on
       // Ignore key repeat and the keypress that caused the level-up, so holding Enter
       // while confirming rows does not close the screen the instant it appears.
       if (e.repeat || performance.now() - openedAt.current < 700) return;
-      if (e.key === "Escape" || e.key === "Enter") onDismiss();
+      if (e.key === "Enter") {
+        // Let focused buttons handle Enter natively so we don't dismiss twice.
+        if (e.target?.closest?.("button")) return;
+        e.preventDefault();
+        onDismiss();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -62,10 +77,12 @@ export default function LevelUpScreen({ level, queuedCount, confirmed, total, on
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={`Новий рівень ${level}: ${reward.title}`}
-      className={`lvl-backdrop lvl-burst-${reward.burst}`}
+      className={`lvl-backdrop lvl-burst-${reward.burst} focus:outline-none`}
       onClick={onDismiss}
       style={{ "--lvl-from": from, "--lvl-to": to }}
     >
