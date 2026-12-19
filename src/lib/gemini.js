@@ -1,11 +1,13 @@
 // Gemini-powered batch and single-string translation of Minecraft mod localization strings.
 // Runs entirely from the browser against the Generative Language REST API,
-// which supports CORS with an API key passed as a query parameter.
+// which supports CORS with an API key passed via the x-goog-api-key header.
 
 import { ApiKeyError } from "./apiErrors";
-import { DEFAULT_MODEL } from "./settings";
+import { DEFAULT_MODEL, parseGlossary } from "./settings";
 
 const ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models";
+const MAX_RETRY_AFTER_MS = 30_000;
+const MAX_RETRIES = 3;
 
 // Turn off aggressive safety filtering so game terminology (weapons, explosions,
 // death messages, hostile mobs, potions) is never falsely blocked by Google.
@@ -37,11 +39,19 @@ TRANSLATION RULES:
 
 Return the complete JSON object for every key you were given.`;
 
-// Mod markup rules for the active syntax extensions, appended to the prompt.
-export const systemPromptFor = (syntax) => {
+// Mod markup rules for the active syntax extensions and optional project glossary.
+export const systemPromptFor = (syntax, glossary) => {
+  let prompt = SYSTEM_PROMPT;
   const hints = syntax?.extensions.map((extension) => `- ${extension.promptHint}`) ?? [];
-  if (!hints.length) return SYSTEM_PROMPT;
-  return `${SYSTEM_PROMPT}\n\nMOD MARKUP (copy verbatim like the placeholders above):\n${hints.join("\n")}`;
+  if (hints.length) {
+    prompt += `\n\nMOD MARKUP (copy verbatim like the placeholders above):\n${hints.join("\n")}`;
+  }
+  const glossaryEntries = Array.isArray(glossary) ? glossary : parseGlossary(glossary);
+  if (glossaryEntries.length) {
+    const lines = glossaryEntries.map(({ source, target }) => `- ${source} → ${target}`);
+    prompt += `\n\nPROJECT GLOSSARY (always use these exact translations):\n${lines.join("\n")}`;
+  }
+  return prompt;
 };
 
 const cleanModelId = (m) => String(m || DEFAULT_MODEL).replace(/^models\//, "").trim();
@@ -76,14 +86,120 @@ export const parseErrorMessage = (status, rawBody) => {
   return `Помилка Gemini API (${status})${apiMessage ? `: ${apiMessage}` : ""}`;
 };
 
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const toGeminiError = (status, rawBody) => {
+  const message = parseErrorMessage(status, rawBody);
+  const keyRefused = status === 403 || (status === 400 && /API key not valid/i.test(rawBody));
+  const error = keyRefused ? new ApiKeyError(message) : new Error(message);
+  error.status = status;
+  return error;
+};
+
+const isFatalGeminiError = (error) => error instanceof ApiKeyError || error?.status === 404;
+
+const parseRetryAfterMs = (headerValue, nowMs = Date.now()) => {
+  if (typeof headerValue !== "string") return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const ms = Number.parseFloat(trimmed) * 1000;
+    return Number.isFinite(ms) ? Math.min(Math.max(0, ms), MAX_RETRY_AFTER_MS) : null;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(Math.max(0, dateMs - nowMs), MAX_RETRY_AFTER_MS);
+  }
+  return null;
+};
+
+const wait = (ms, signal) => {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+};
+
+const extractJsonObject = (data) => {
+  const blockReason = data?.promptFeedback?.blockReason;
+  if (blockReason) {
+    throw new Error(`Gemini заблокував відповідь (${blockReason}).`);
+  }
+  const candidate = data?.candidates?.[0];
+  if (!candidate) {
+    throw new Error("Gemini не повернув варіантів відповіді.");
+  }
+  const text = candidate.content?.parts?.map((part) => part.text ?? "").join("") ?? "";
+  if (!text.trim()) {
+    const finishReason = candidate.finishReason;
+    throw new Error(
+      finishReason
+        ? `Gemini заблокував відповідь (${finishReason}).`
+        : "Gemini повернув порожню відповідь."
+    );
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(cleanJson(text));
+  } catch (cause) {
+    throw new Error("Gemini повернув некоректний JSON.", { cause });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Gemini повернув некоректну структуру JSON.");
+  }
+  return parsed;
+};
+
+const requestGemini = async (body, { apiKey, model, signal }, attempt = 0) => {
+  const cleanModel = cleanModelId(model);
+  let response;
+  try {
+    response = await fetch(`${ENDPOINT}/${encodeURIComponent(cleanModel)}:generateContent`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new Error("Не вдалося з'єднатися з Gemini API. Перевірте підключення до мережі.", {
+      cause: error,
+    });
+  }
+
+  if ((response.status === 429 || response.status === 503) && attempt < MAX_RETRIES) {
+    const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("Retry-After"));
+    await wait(retryAfterMs ?? 1000 * 2 ** attempt, signal);
+    return requestGemini(body, { apiKey, model, signal }, attempt + 1);
+  }
+
+  if (!response.ok) {
+    const rawBody = await response.text();
+    throw toGeminiError(response.status, rawBody);
+  }
+
+  return response.json();
+};
 
 // Retrieve the list of models actually available on the user's Google account
 export const fetchAvailableGeminiModels = async (rawKey) => {
   const apiKey = rawKey?.trim();
   if (!apiKey) return [];
   try {
-    const response = await fetch(`${ENDPOINT}?key=${encodeURIComponent(apiKey)}`);
+    const response = await fetch(ENDPOINT, {
+      headers: { "x-goog-api-key": apiKey },
+    });
     if (!response.ok) return [];
     const data = await response.json();
     const list = data?.models || [];
@@ -112,32 +228,36 @@ export const testGeminiConnection = async (rawKey, rawModel) => {
     safetySettings: SAFETY_SETTINGS,
   };
 
-  const response = await fetch(
-    `${ENDPOINT}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }
-  );
+  const response = await fetch(`${ENDPOINT}/${encodeURIComponent(model)}:generateContent`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
+    body: JSON.stringify(body),
+  });
 
   if (!response.ok) {
     const rawBody = await response.text();
-    throw new Error(parseErrorMessage(response.status, rawBody));
+    throw toGeminiError(response.status, rawBody);
   }
 
   return true;
 };
 
 // Translate a single string using Gemini
-export const translateSingleGemini = async (text, settings = {}, { signal, syntax } = {}) => {
+export const translateSingleGemini = async (
+  text,
+  settings = {},
+  { signal, syntax, glossary } = {}
+) => {
   const apiKey = settings?.apiKey?.trim();
   if (!apiKey) throw new Error("Не вказано ключ Gemini API.");
   const model = cleanModelId(settings?.model);
 
   const source = { test_key: String(text ?? "") };
   const body = {
-    system_instruction: { parts: [{ text: systemPromptFor(syntax) }] },
+    system_instruction: { parts: [{ text: systemPromptFor(syntax, glossary ?? settings?.glossary) }] },
     contents: [{ role: "user", parts: [{ text: JSON.stringify(source) }] }],
     safetySettings: SAFETY_SETTINGS,
     generationConfig: {
@@ -147,36 +267,18 @@ export const translateSingleGemini = async (text, settings = {}, { signal, synta
     },
   };
 
-  const response = await fetch(
-    `${ENDPOINT}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal,
-    }
-  );
-
-  if (!response.ok) {
-    const rawBody = await response.text();
-    throw new Error(parseErrorMessage(response.status, rawBody));
-  }
-
-  const data = await response.json();
-  const rawText =
-    data?.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("") ?? "";
-
-  const parsed = JSON.parse(cleanJson(rawText));
-  return parsed.test_key ?? "";
+  const data = await requestGemini(body, { apiKey, model, signal });
+  const parsed = extractJsonObject(data);
+  return typeof parsed.test_key === "string" ? parsed.test_key : "";
 };
 
 // Translate one batch of entries. `entries` is [{ key, original }, ...].
-const translateBatch = async (entries, { apiKey, model, signal, syntax }, attempt = 0) => {
+const translateBatch = async (entries, { apiKey, model, signal, syntax, glossary }) => {
   const source = {};
   for (const entry of entries) source[entry.key] = String(entry.original ?? "");
 
   const body = {
-    system_instruction: { parts: [{ text: systemPromptFor(syntax) }] },
+    system_instruction: { parts: [{ text: systemPromptFor(syntax, glossary) }] },
     contents: [{ role: "user", parts: [{ text: JSON.stringify(source) }] }],
     safetySettings: SAFETY_SETTINGS,
     generationConfig: {
@@ -186,57 +288,8 @@ const translateBatch = async (entries, { apiKey, model, signal, syntax }, attemp
     },
   };
 
-  const cleanModel = cleanModelId(model);
-  let response;
-  try {
-    response = await fetch(
-      `${ENDPOINT}/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal,
-      }
-    );
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    throw new Error("Не вдалося з'єднатися з Gemini API. Перевірте підключення до мережі.", {
-      cause: error,
-    });
-  }
-
-  // Transient errors: back off and retry a couple of times before giving up.
-  if ((response.status === 429 || response.status === 503) && attempt < 3) {
-    await wait(1000 * 2 ** attempt);
-    return translateBatch(entries, { apiKey, model, signal, syntax }, attempt + 1);
-  }
-
-  if (!response.ok) {
-    const rawBody = await response.text();
-    const message = parseErrorMessage(response.status, rawBody);
-    const keyRefused = response.status === 403 || (response.status === 400 && /API key not valid/i.test(rawBody));
-    throw keyRefused ? new ApiKeyError(message) : new Error(message);
-  }
-
-  const data = await response.json();
-  const text =
-    data?.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("") ?? "";
-
-  if (!text.trim()) {
-    const blockReason = data?.promptFeedback?.blockReason || data?.candidates?.[0]?.finishReason;
-    throw new Error(
-      blockReason
-        ? `Gemini заблокував відповідь (${blockReason}).`
-        : "Gemini повернув порожню відповідь."
-    );
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(cleanJson(text));
-  } catch (cause) {
-    throw new Error("Gemini повернув некоректний JSON.", { cause });
-  }
+  const data = await requestGemini(body, { apiKey, model, signal });
+  const parsed = extractJsonObject(data);
 
   const result = {};
   for (const entry of entries) {
@@ -250,43 +303,72 @@ const translateBatch = async (entries, { apiKey, model, signal, syntax }, attemp
 export const translateAll = async (
   entries,
   settings,
-  { onBatch, signal, syntax, batchSize = 35, concurrency = 2 } = {}
+  { onBatch, signal, syntax, glossary, batchSize = 35, concurrency = 2 } = {}
 ) => {
   const apiKey = settings?.apiKey?.trim();
   if (!apiKey) throw new Error("Не вказано ключ Gemini API.");
   const model = cleanModelId(settings?.model);
+  const resolvedGlossary = glossary ?? settings?.glossary;
 
   const batches = [];
   for (let i = 0; i < entries.length; i += batchSize) {
     batches.push(entries.slice(i, i + batchSize));
   }
 
+  const batchController = new AbortController();
+  const onCallerAbort = () => batchController.abort();
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  signal?.addEventListener("abort", onCallerAbort, { once: true });
+
   let cursor = 0;
   let firstError = null;
+  let fatalError = null;
   let succeeded = 0;
   let failed = 0;
 
   const worker = async () => {
-    while (cursor < batches.length) {
+    while (cursor < batches.length && !fatalError) {
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
       const batch = batches[cursor++];
       try {
-        const result = await translateBatch(batch, { apiKey, model, signal, syntax });
-        succeeded += Object.keys(result).length;
+        const result = await translateBatch(batch, {
+          apiKey,
+          model,
+          signal: batchController.signal,
+          syntax,
+          glossary: resolvedGlossary,
+        });
+        const count = Object.keys(result).length;
+        succeeded += count;
+        const missing = batch.length - count;
+        if (missing > 0) failed += missing;
         onBatch?.(result, batch, null);
       } catch (error) {
-        if (signal?.aborted) throw error;
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        if (fatalError) return;
         if (!firstError) firstError = error;
         failed += batch.length;
         onBatch?.({}, batch, error);
+        if (isFatalGeminiError(error)) {
+          fatalError = error;
+          batchController.abort();
+          return;
+        }
       }
     }
   };
 
-  const workerCount = Math.min(concurrency, batches.length) || 0;
-  await Promise.all(Array.from({ length: workerCount }, worker));
+  try {
+    const workerCount = Math.min(concurrency, batches.length) || 0;
+    await Promise.all(Array.from({ length: workerCount }, worker));
+  } finally {
+    signal?.removeEventListener("abort", onCallerAbort);
+  }
 
+  if (fatalError) throw fatalError;
   if (succeeded === 0 && firstError) throw firstError;
 
-  return { succeeded, failed, hadErrors: Boolean(firstError) };
+  return { succeeded, failed, hadErrors: Boolean(firstError) || failed > 0 };
 };

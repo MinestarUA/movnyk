@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { DEFAULT_SEARCH_PROMPTS, buildSearchPrompt, loadSettings, saveSettings } from "./settings";
+import {
+  DEFAULT_SEARCH_PROMPTS,
+  buildSearchPrompt,
+  loadSettings,
+  parseGlossary,
+  saveSettings,
+} from "./settings";
 
 const store = new Map();
 
@@ -98,6 +104,43 @@ describe("settings", () => {
   it("falls back to the default when a saved template is blank", () => {
     saveSettings({ apiKey: "", model: "gemini-2.5-flash", searchPrompts: { correct: "   ", translate: "" } });
     expect(loadSettings().searchPrompts).toEqual(DEFAULT_SEARCH_PROMPTS);
+  });
+
+  it("defaults glossary to empty string and round-trips it", () => {
+    expect(loadSettings().glossary).toBe("");
+    saveSettings({ glossary: "Mana = Мана\nSoul => Душа" });
+    expect(loadSettings().glossary).toBe("Mana = Мана\nSoul => Душа");
+    saveSettings({ glossary: 123 });
+    expect(loadSettings().glossary).toBe("");
+  });
+});
+
+describe("parseGlossary", () => {
+  it("parses = and => pairs while ignoring comments, blank lines, and incomplete rows", () => {
+    const raw = [
+      "",
+      "  # comment",
+      "  Mana = Мана  ",
+      "Spirit => Дух",
+      "= missing source",
+      "missing target =",
+      "no separator here",
+      "Arrow => a = b",
+      "Equals = a => b",
+    ].join("\n");
+
+    expect(parseGlossary(raw)).toEqual([
+      { source: "Mana", target: "Мана" },
+      { source: "Spirit", target: "Дух" },
+      { source: "Arrow", target: "a = b" },
+      { source: "Equals", target: "a => b" },
+    ]);
+  });
+
+  it("returns an empty array for non-string or blank input", () => {
+    expect(parseGlossary(null)).toEqual([]);
+    expect(parseGlossary(undefined)).toEqual([]);
+    expect(parseGlossary("  \n# only comment\n")).toEqual([]);
   });
 });
 

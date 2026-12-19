@@ -11,18 +11,23 @@ import {
   testDeeplConnection,
 } from "./deepl";
 
+const withGlossary = (settings, options) =>
+  options?.glossary !== undefined ? options : { ...options, glossary: settings?.glossary };
+
 export const translateAll = (entries, settings, options) => {
+  const nextOptions = withGlossary(settings, options);
   if (settings?.aiProvider === "deepl") {
-    return translateAllDeepL(entries, settings, options);
+    return translateAllDeepL(entries, settings, nextOptions);
   }
-  return translateAllGemini(entries, settings, options);
+  return translateAllGemini(entries, settings, nextOptions);
 };
 
 export const translateSingle = (text, settings, options) => {
+  const nextOptions = withGlossary(settings, options);
   if (settings?.aiProvider === "deepl") {
-    return translateSingleDeepL(text, settings, options);
+    return translateSingleDeepL(text, settings, nextOptions);
   }
-  return translateSingleGemini(text, settings, options);
+  return translateSingleGemini(text, settings, nextOptions);
 };
 
 export const testConnection = (settings) => {

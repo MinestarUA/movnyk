@@ -67,8 +67,37 @@ const DEFAULTS = {
   focusSearchOnFind: true,
   wordAutocompleteEnabled: true,
   rewardsEnabled: true,
+  glossary: "",
   syntaxExtensions: {}, // { [extension id]: true } for manually enabled ones
   syntaxAutoDetect: true,
+};
+
+// Parses glossary lines of `source = target` or `source => target`,
+// ignoring blank lines, `#` comments, and entries missing either side.
+export const parseGlossary = (raw) => {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  const entries = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const arrowIndex = trimmed.indexOf("=>");
+    const eqIndex = trimmed.indexOf("=");
+    let sepIndex = -1;
+    let sepLength = 0;
+    if (arrowIndex !== -1 && (eqIndex === -1 || arrowIndex <= eqIndex)) {
+      sepIndex = arrowIndex;
+      sepLength = 2;
+    } else if (eqIndex !== -1) {
+      sepIndex = eqIndex;
+      sepLength = 1;
+    }
+    if (sepIndex === -1) continue;
+    const source = trimmed.slice(0, sepIndex).trim();
+    const target = trimmed.slice(sepIndex + sepLength).trim();
+    if (!source || !target) continue;
+    entries.push({ source, target });
+  }
+  return entries;
 };
 
 // Keeps only known extensions that are switched on.
@@ -109,6 +138,7 @@ export const loadSettings = () => {
         typeof parsed.wordAutocompleteEnabled === "boolean" ? parsed.wordAutocompleteEnabled : true,
       rewardsEnabled:
         typeof parsed.rewardsEnabled === "boolean" ? parsed.rewardsEnabled : true,
+      glossary: typeof parsed.glossary === "string" ? parsed.glossary : "",
       syntaxExtensions: normalizeSyntaxExtensions(parsed.syntaxExtensions),
       syntaxAutoDetect:
         typeof parsed.syntaxAutoDetect === "boolean" ? parsed.syntaxAutoDetect : true,
@@ -137,6 +167,7 @@ export const saveSettings = (settings) => {
         focusSearchOnFind: settings.focusSearchOnFind !== false,
         wordAutocompleteEnabled: settings.wordAutocompleteEnabled !== false,
         rewardsEnabled: settings.rewardsEnabled !== false,
+        glossary: typeof settings.glossary === "string" ? settings.glossary : "",
         syntaxExtensions: normalizeSyntaxExtensions(settings.syntaxExtensions),
         syntaxAutoDetect: settings.syntaxAutoDetect !== false,
       })
