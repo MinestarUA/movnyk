@@ -4,7 +4,7 @@
 
 import { emphasis } from "./markdown";
 
-const LINK = String.raw`(?:item|entry|command|patchouli|https?):\/\/[^)\s]*`;
+const LINK = String.raw`(?:item|entry|category|book|command|patchouli|https?):\/\/[^)\s]*`;
 
 const COLOR_CODE = /^\[#\]\(([0-9A-Fa-f]{6})\)$/;
 const COLOR_RESET = "[#]()";
@@ -15,7 +15,7 @@ const applyStyle = (style, code) => {
   return hex ? { ...style, color: `#${hex[1].toLowerCase()}` } : style;
 };
 
-const MARKUP = /\[#\]\([0-9A-Fa-f]{6}\)|\]\((?:item|entry):\/\//;
+const MARKUP = /\[#\]\([0-9A-Fa-f]{6}\)|\]\((?:item|entry|category|book):\/\//;
 
 export default {
   id: "modonomicon",

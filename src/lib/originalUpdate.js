@@ -18,7 +18,12 @@ export const uniqueByText = (items, getText) => {
   const groups = new Map();
   for (const item of items) {
     const text = getText(item);
-    groups.set(text, [...(groups.get(text) ?? []), item]);
+    let group = groups.get(text);
+    if (!group) {
+      group = [];
+      groups.set(text, group);
+    }
+    group.push(item);
   }
   return new Map(
     [...groups]

@@ -33,7 +33,9 @@ export const extractPatchouliUnits = (path, json, langKeys = new Set()) => {
   for (const field of isCategory ? CATEGORY_FIELDS : ENTRY_FIELDS) add(`/${field}`, json?.[field]);
   if (!isCategory && Array.isArray(json?.pages)) {
     json.pages.forEach((page, i) => {
-      if (page && typeof page === "object") {
+      if (typeof page === "string") {
+        add(`/pages/${i}`, page);
+      } else if (page && typeof page === "object") {
         for (const field of PAGE_FIELDS) add(`/pages/${i}/${field}`, page[field]);
       }
     });
@@ -113,6 +115,8 @@ export const bookRowLabel = (key, bookName) => {
   const file = path.replace(/^.*?\/en_us\//, "").replace(/\.json$/, "");
   const [, first, second, third] = pointer.split("/");
   const field =
-    first === "pages" ? `с. ${Number(second) + 1} · ${FIELD_WORDS[third] ?? third}` : (FIELD_WORDS[first] ?? first);
+    first === "pages"
+      ? `с. ${Number(second) + 1} · ${third ? (FIELD_WORDS[third] ?? third) : FIELD_WORDS.text}`
+      : (FIELD_WORDS[first] ?? first);
   return [bookName, file, field].filter(Boolean).join(" · ");
 };

@@ -28,6 +28,7 @@ describe("extractPatchouliUnits", () => {
     ],
     ["a blank value", ENTRY_PATH, { name: "  " }, []],
     ["a resource id", ENTRY_PATH, { name: "mymod:some_id" }, []],
+    ["string-shorthand pages", ENTRY_PATH, { name: "E", pages: ["Plain text", "  "] }, ["/name", "/pages/0"]],
   ])("%s", (_name, path, json, pointers) => {
     expect(pointersOf(extractPatchouliUnits(path, json))).toEqual(pointers);
   });
@@ -50,6 +51,11 @@ describe("applyPatchouliTranslations", () => {
   it("ignores pointers to missing or non-string fields", () => {
     const out = applyPatchouliTranslations({ ...json, sortnum: 3 }, [["/sortnum", "x"], ["/pages/5/text", "x"]]);
     expect(out).toEqual({ ...json, sortnum: 3 });
+  });
+
+  it("replaces string-shorthand pages", () => {
+    const out = applyPatchouliTranslations({ name: "E", pages: ["One", "Two"] }, [["/pages/0", "Один"]]);
+    expect(out.pages).toEqual(["Один", "Two"]);
   });
 });
 
@@ -86,6 +92,7 @@ describe("bookRowLabel", () => {
   it.each([
     ["an entry name", key("entries/x/y.json", "/name"), "entries/x/y · назва"],
     ["a page title (pages are 1-based)", key("entries/x/y.json", "/pages/0/title"), "entries/x/y · с. 1 · заголовок"],
+    ["a string-shorthand page", key("entries/x/y.json", "/pages/0"), "entries/x/y · с. 1 · текст"],
     ["a category description", key("categories/c.json", "/description"), "categories/c · опис"],
   ])("labels %s", (_name, rowKey, label) => {
     expect(bookRowLabel(rowKey)).toBe(label);

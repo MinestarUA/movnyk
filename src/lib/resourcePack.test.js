@@ -10,10 +10,15 @@ import {
 
 describe("versionRowFor", () => {
   it.each([
+    ["1.12.2", 3],
+    ["1.13", 4],
+    ["1.14.4", 4],
+    ["1.15", 5],
+    ["1.16.1", 5],
     ["1.20", 15],
     ["1.21.10", 69],
     ["26.1.2", 84],
-    ["1.12.2", null],
+    ["1.8.9", null],
   ])("%s -> format %s", (version, format) => {
     expect(versionRowFor(version)?.format ?? null).toBe(format);
   });
@@ -46,12 +51,15 @@ modId = "minecraft"
 versionRange = "[1.21.1,1.21.2)"
 `;
   const fabric = (minecraft) => JSON.stringify({ depends: { minecraft } });
+  const quilt = (depends) => JSON.stringify({ quilt_loader: { depends } });
 
   it.each([
     ["neoforge block before the minecraft block", { modsToml: neoforgeToml }, "1.21.1"],
     ["fabric tilde range", { fabricModJson: fabric("~1.20.1") }, "1.20.1"],
     ["fabric array range", { fabricModJson: fabric([">=1.21"]) }, "1.21.1"],
     ["fabric wildcard", { fabricModJson: fabric("1.21.x") }, "1.21.1"],
+    ["quilt.mod.json string range", { quiltModJson: quilt([{ id: "minecraft", versions: ">=1.20.1" }]) }, "1.20.1"],
+    ["quilt.mod.json array range with BOM", { quiltModJson: `\uFEFF${quilt([{ id: "minecraft", versions: [">=1.21.4"] }])}` }, "1.21.4"],
     ["a Forge range with no lower bound", { modsToml: '[[dependencies.m]]\nmodId="minecraft"\nversionRange="[,1.20.2)"\n' }, null],
     ["a fabric range with no lower bound", { fabricModJson: fabric("<1.21") }, null],
     ["no metadata", {}, null],
@@ -91,6 +99,13 @@ describe("buildResourcePackFiles", () => {
     const { files } = await buildResourcePackFiles({ translations, pack, description: "d" });
     expect(Object.keys(files).sort()).toEqual(["assets/ae2/lang/uk_ua.json", "pack.mcmeta"]);
     expect(JSON.parse(files["assets/ae2/lang/uk_ua.json"])).toEqual({ "item.ae2.a": "А" });
+    expect(JSON.parse(files["pack.mcmeta"]).pack.pack_format).toBe(15);
+  });
+
+  it("falls back to DEFAULT_MC_VERSION format when mcVersion is unknown", async () => {
+    const translations = [{ key: "item.ae2.a", original: "A", translated: "А" }];
+    const pack = { namespace: "ae2", mcVersion: "1.8.9", language: "uk_ua" };
+    const { files } = await buildResourcePackFiles({ translations, pack, description: "d" });
     expect(JSON.parse(files["pack.mcmeta"]).pack.pack_format).toBe(15);
   });
 });

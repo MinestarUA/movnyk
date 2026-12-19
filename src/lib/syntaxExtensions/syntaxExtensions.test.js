@@ -34,17 +34,29 @@ describe("syntax selection", () => {
 describe("Patchouli", () => {
   const PATCHOULI = getSyntax(["patchouli"]);
 
-  it("tokenizes codes, including arguments with spaces", () => {
+  it("tokenizes codes, including arguments with spaces, without swallowing tooltip text", () => {
     const input = "$(l)Bold$() $(l:https://a.b/c)link$(/l) $(t:Some tip)hover$(/t) $(#f80)x";
     expect(codesOf(input, PATCHOULI)).toEqual([
       "$(l)",
       "$()",
       "$(l:https://a.b/c)",
       "$(/l)",
-      "$(t:Some tip)",
+      "$(t:",
+      ")",
       "$(/t)",
       "$(#f80)",
     ]);
+    expect(tokenizeString("$(t:Some tip)hover$(/t)", PATCHOULI)).toEqual([
+      { type: "syntax-code", syntax: "patchouli", value: "$(t:" },
+      { type: "text", value: "Some tip" },
+      { type: "syntax-code", syntax: "patchouli", value: ")" },
+      { type: "text", value: "hover" },
+      { type: "syntax-code", syntax: "patchouli", value: "$(/t)" },
+    ]);
+  });
+
+  it("keeps style across tooltip delimiters", () => {
+    expect(styleAt("$(c)$(t:Some tip)hover$(/t)X", "X", PATCHOULI).color).toBe(MC_COLORS.c);
   });
 
   it("does not treat a lone dollar sign as a code", () => {
@@ -136,6 +148,7 @@ describe("Modonomicon", () => {
     ["a [#](AA00AA)Foliot[#]() here", ["[#](AA00AA)", "[#]()"]],
     ["the [](item://occultism:gem).", ["[](item://occultism:gem)"]],
     ["a [Magic Lamp](entry://getting_started/magic_lamps).", ["[", "](entry://getting_started/magic_lamps)"]],
+    ["see [Cat](category://basics) and [Book](book://guide).", ["[", "](category://basics)", "[", "](book://guide)"]],
     ["line\\\nnext", ["\\"]],
   ])("tokenizes %j", (text, expected) => {
     expect(codesOf(text, MODONOMICON)).toEqual(expected);

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { deleteSession, findResumableSession, loadSessions, saveSession } from "./sessions";
+import { deleteSession, findResumableSession, loadSessions, newSessionId, saveSession } from "./sessions";
 
 const store = new Map();
 
@@ -52,7 +52,7 @@ describe("sessions", () => {
     });
 
     it("replaces a Minecraft version missing from the format table with the default", () => {
-      store.set("movnyk.sessions", JSON.stringify([{ ...session("a"), savedAt: 1, pack: { ...pack, mcVersion: "1.12.2" } }]));
+      store.set("movnyk.sessions", JSON.stringify([{ ...session("a"), savedAt: 1, pack: { ...pack, mcVersion: "1.8.9" } }]));
       expect(loadSessions()[0].pack).toEqual({ ...pack, mcVersion: "1.20.1" });
     });
 
@@ -214,5 +214,35 @@ describe("findResumableSession", () => {
       ...saved,
     ];
     expect(findResumableSession(sessions, "en_us.json", content("a", "b"))?.id).toBe("old");
+  });
+
+  it("resumes across .jar version bumps by exact name first, then suffix, then normalized base", () => {
+    const sessions = [
+      { id: "suffix-match", name: "oldmod-1.0.0.jar · assets/ae2/lang/en_us.json", translations: rows("a", "b", "c"), savedAt: 3 },
+      { id: "exact-match", name: "ae2-15.2.0.jar · assets/ae2/lang/en_us.json", translations: rows("a", "b", "c"), savedAt: 1 },
+      { id: "base-match", name: "create-forge-0.5.1.jar", translations: rows("k1", "k2", "k3"), savedAt: 2 },
+    ];
+    expect(findResumableSession(sessions, "ae2-15.2.0.jar · assets/ae2/lang/en_us.json", content("a", "b"))?.id).toBe("exact-match");
+    expect(findResumableSession(sessions, "ae2-15.3.0.jar · assets/ae2/lang/en_us.json", content("a", "b"))?.id).toBe("suffix-match");
+    expect(findResumableSession(sessions, "create-neoforge-0.6.0.jar", content("k1", "k2"))?.id).toBe("base-match");
+    expect(findResumableSession(sessions, "create-neoforge-0.6.0.jar", content("x", "y"))).toBeNull();
+  });
+});
+
+describe("newSessionId", () => {
+  it("falls back when crypto.randomUUID is unavailable", () => {
+    const originalCrypto = globalThis.crypto;
+    try {
+      Object.defineProperty(globalThis, "crypto", {
+        value: { getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto) },
+        configurable: true,
+      });
+      expect(newSessionId()).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+
+      Object.defineProperty(globalThis, "crypto", { value: undefined, configurable: true });
+      expect(newSessionId()).toBeTruthy();
+    } finally {
+      Object.defineProperty(globalThis, "crypto", { value: originalCrypto, configurable: true });
+    }
   });
 });

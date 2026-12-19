@@ -62,22 +62,34 @@ describe("mergeLangFile", () => {
     expect(next[0]).toMatchObject({ translated: "Яблуко", confirmed: false });
   });
 
-  it("coerces non-string values and ignores null/undefined", () => {
+  it("coerces primitive non-string values and ignores null/undefined/objects/arrays", () => {
     const { next, applied } = mergeLangFile(rows, { a: 5, b: null });
     expect(applied).toBe(1);
     expect(next[0].translated).toBe("5");
     expect(next[1].translated).toBe("старий");
+
+    const withObjects = mergeLangFile(rows, { a: { nested: "x" }, b: ["y"] });
+    expect(withObjects.applied).toBe(0);
+    expect(withObjects.next[0].translated).toBe("");
+    expect(withObjects.next[1].translated).toBe("старий");
   });
 });
 
 describe("parseLangContent", () => {
-  it("parses valid JSON string", () => {
-    const result = parseLangContent('{"item.apple": "Яблуко"}');
+  it("parses valid JSON string and strips UTF-8 BOM", () => {
+    const result = parseLangContent('\uFEFF{"item.apple": "Яблуко"}');
     expect(result).toEqual({ "item.apple": "Яблуко" });
   });
 
-  it("parses Minecraft .lang format (key=value)", () => {
-    const langText = `
+  it("ignores object, array, and null JSON values", () => {
+    const result = parseLangContent(
+      '{"item.apple": "Яблуко", "nested": {"a": 1}, "arr": ["x"], "empty": null}'
+    );
+    expect(result).toEqual({ "item.apple": "Яблуко" });
+  });
+
+  it("parses Minecraft .lang format (key=value) and strips UTF-8 BOM", () => {
+    const langText = `\uFEFF
 # Comment line
 item.apple=Яблуко
 item.bread=Хліб
@@ -92,17 +104,19 @@ item.cake=Торт=з кремом
     });
   });
 
-  it("strips separator padding in .lang format but keeps trailing spaces", () => {
+  it("strips separator padding in .lang format but keeps trailing and deliberate leading spaces", () => {
     const langText = `
 item.apple = Яблуко 
 item.bread =   Хліб
 gui.prefix=Рівень: 
+gui.suffix= од.
 `;
     const result = parseLangContent(langText);
     expect(result).toEqual({
       "item.apple": "Яблуко ",
       "item.bread": "Хліб",
       "gui.prefix": "Рівень: ",
+      "gui.suffix": " од.",
     });
   });
 

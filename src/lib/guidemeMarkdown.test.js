@@ -64,8 +64,15 @@ describe("rewriteGuidePage", () => {
     expect(rewrite(PAGE, [])).toBe(PAGE);
   });
 
-  it("escapes a pipe in a table cell", () => {
+  it("escapes a pipe in a table cell, including after an escaped backslash", () => {
     expect(rewrite(PAGE, [[keyOf("x"), "a | b"]])).toContain("| a \\| b | y |");
+    expect(rewrite(PAGE, [[keyOf("x"), "a \\| b"]])).toContain("| a \\| b | y |");
+    expect(rewrite(PAGE, [[keyOf("x"), "a \\\\| b"]])).toContain("| a \\\\\\| b | y |");
+  });
+
+  it("decodes YAML-only double-quoted escapes (\\' and \\ ) in navigation title", () => {
+    const page = '---\nnavigation:\n  title: "It\\\'s\\ good\\\\\\\'day"\n---\n\nBody.\n';
+    expect(pairs(page)[0]).toEqual(["title", "It's good\\'day"]);
   });
 
   it("quotes a title that is not a safe plain scalar and keeps the rest of the frontmatter", () => {
@@ -86,9 +93,10 @@ describe("rewriteGuidePage", () => {
     expect(out).toContain(`title: ${written}\r\n`);
   });
 
-  it("collapses newlines in a translation without changing the structure", () => {
-    const out = rewrite(PAGE, [[keyOf("Body text."), "Перший.\n\nДругий."]]);
-    expect(out).toContain("Перший. Другий.");
+  it("collapses newlines and CR in a translation without changing the structure", () => {
+    const out = rewrite(PAGE, [[keyOf("Body text."), "Перший.\r\n\r\nДругий.\rТретій."]]);
+    expect(out).toContain("Перший. Другий. Третій.");
+    expect(out).not.toContain("Перший.\r");
     expect(hasSameStructure(PAGE, out)).toBe(true);
   });
 

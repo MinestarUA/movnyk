@@ -8,16 +8,23 @@ export const parseLangContent = (text) => {
   if (!text || typeof text !== "string") {
     throw new Error("Вміст порожній");
   }
-  const trimmed = text.trim();
+  const cleanText = text.replace(/^\uFEFF/, "");
+  const trimmed = cleanText.trim();
   if (trimmed.startsWith("{")) {
-    const parsed = JSON.parse(text);
+    const parsed = JSON.parse(cleanText);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       throw new Error("JSON повинен бути об'єктом");
     }
-    return parsed;
+    const result = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      // Ignore nested objects, arrays, and null so they never coerce to "[object Object]" or "null".
+      if (typeof value === "object") continue;
+      result[key] = value;
+    }
+    return result;
   }
 
-  const lines = text.split(/\r?\n/);
+  const lines = cleanText.split(/\r?\n/);
   const result = {};
   let found = false;
   for (const line of lines) {
@@ -25,10 +32,13 @@ export const parseLangContent = (text) => {
     if (!trimmedLine || trimmedLine.startsWith("#")) continue;
     const eqIdx = line.indexOf("=");
     if (eqIdx !== -1) {
-      const key = line.slice(0, eqIdx).trim();
-      // Whitespace hugging the "=" is separator padding, but a trailing space in
-      // a value can be deliberate (prefix strings), so only the left side goes.
-      const val = line.slice(eqIdx + 1).replace(/^[ \t]+/, "");
+      const rawKey = line.slice(0, eqIdx);
+      const key = rawKey.trim();
+      const rawVal = line.slice(eqIdx + 1);
+      // Strip leading horizontal whitespace after "=" only when the key side
+      // also uses separator padding ("key = value"); preserve deliberate
+      // leading spaces in strict Minecraft "key= value" entries.
+      const val = /[ \t]$/.test(rawKey) ? rawVal.replace(/^[ \t]+/, "") : rawVal;
       if (key) {
         result[key] = val;
         found = true;
@@ -48,7 +58,7 @@ export const mergeLangFile = (
   let skipped = 0;
   const next = translations.map((t) => {
     const raw = loaded[t.key];
-    if (raw == null) return t;
+    if (raw == null || typeof raw === "object") return t;
     if (skipApproved && t.confirmed) {
       skipped += 1;
       return t;

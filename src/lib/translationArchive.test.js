@@ -41,6 +41,20 @@ describe("translationsFromArchive", () => {
     expect(result.values).toEqual({ [`book:${entry}#/name`]: "Назва", [`book:${entry}#/pages/0/text`]: "Текст" });
   });
 
+  it("unescapes RFC 6901 JSON Pointer segments (~1 and ~0)", async () => {
+    const translated = JSON.stringify({ "a/b": "Слеш", "c~d": "Тильда", "~1": "Літерал" });
+    const result = await run({ "assets/a/patchouli_books/g/uk_ua/entries/e.json": translated }, [
+      `book:${entry}#/a~1b`,
+      `book:${entry}#/c~0d`,
+      `book:${entry}#/~01`,
+    ]);
+    expect(result.values).toEqual({
+      [`book:${entry}#/a~1b`]: "Слеш",
+      [`book:${entry}#/c~0d`]: "Тильда",
+      [`book:${entry}#/~01`]: "Літерал",
+    });
+  });
+
   it("skips and counts a guide page whose unit count differs from the rows", async () => {
     const files = { "assets/a/guide/_uk_ua/index.md": "Перший.\n\nДругий.\n" };
     const matching = await run(files, [`book:${page}#0`, `book:${page}#1`]);

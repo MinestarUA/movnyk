@@ -36,7 +36,12 @@ const groupByPath = (items) => {
   const groups = new Map();
   for (const item of items) {
     const path = parseBookKey(item.key).path;
-    groups.set(path, [...(groups.get(path) ?? []), item]);
+    let group = groups.get(path);
+    if (!group) {
+      group = [];
+      groups.set(path, group);
+    }
+    group.push(item);
   }
   return groups;
 };

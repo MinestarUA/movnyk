@@ -31,6 +31,7 @@ const bodyOf = (code) => code.slice(2, -1).toLowerCase();
 // Colour set by a code such as "$(thing)" or "$(#f00)"; null for decoration,
 // reset and structural codes.
 const colorOf = (code) => {
+  if (!code.startsWith("$(") || !code.endsWith(")")) return null;
   const body = bodyOf(code);
   if (body in COLOR_ALIASES) return COLOR_ALIASES[body];
   const hex = body.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/);
@@ -39,6 +40,7 @@ const colorOf = (code) => {
 };
 
 const applyStyle = (style, code) => {
+  if (!code.startsWith("$(") || !code.endsWith(")")) return style;
   const body = bodyOf(code);
   if (RESETS.has(body)) return PLAIN_STYLE;
   const color = colorOf(code);
@@ -54,7 +56,8 @@ export default {
   label: "Patchouli",
   description: "Коди книг Patchouli: $(l), $(#f80), $(br), $(l:посилання)…",
   promptHint: 'Patchouli codes like "$(l)", "$()", "$(br)" and "$(l:url)" must be kept exactly.',
-  pattern: String.raw`\$\([^)\n]*\)`,
+  // Keep "$(t:" and ")" as separate delimiters so tooltip text stays translatable.
+  pattern: String.raw`\$\(t:(?=[^)\n]*\))|(?<=\$\(t:[^)\n]*)\)|\$\((?!t:[^)\n]*\))[^)\n]*\)`,
   applyStyle,
   colorOf,
   isLineBreak: (code) => LINE_BREAK_CODE.test(code),

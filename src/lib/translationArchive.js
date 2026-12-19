@@ -22,7 +22,14 @@ export const collectTranslationFiles = (paths, language) => {
   return paths.filter((path) => lang.test(path) || patchouli.test(path) || guide.test(path));
 };
 
-const valueAtPointer = (json, pointer) => pointer.slice(1).split("/").reduce((node, part) => node?.[part], json);
+const unescapePointer = (segment) => segment.replaceAll("~1", "/").replaceAll("~0", "~");
+
+const valueAtPointer = (json, pointer) =>
+  pointer
+    .slice(1)
+    .split("/")
+    .map(unescapePointer)
+    .reduce((node, part) => node?.[part], json);
 
 const kindSequence = (units) => units.map(({ kind }) => kind).join();
 
@@ -49,7 +56,12 @@ export const translationsFromArchive = async ({ files, language, rows, sources =
   for (const row of rows) {
     if (!isBookKey(row.key)) continue;
     const { path } = parseBookKey(row.key);
-    rowsByPath.set(path, [...(rowsByPath.get(path) ?? []), row]);
+    let group = rowsByPath.get(path);
+    if (!group) {
+      group = [];
+      rowsByPath.set(path, group);
+    }
+    group.push(row);
   }
 
   for (const [path, text] of Object.entries(files)) {

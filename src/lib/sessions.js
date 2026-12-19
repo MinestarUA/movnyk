@@ -14,7 +14,20 @@ const MAX_SESSIONS = 5;
 // so a name match alone must not resume another project's progress.
 const MIN_KEY_OVERLAP = 0.5;
 
-export const newSessionId = () => crypto.randomUUID();
+export const newSessionId = () => {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+};
 
 const isValidSession = (session) =>
   Boolean(session) &&
@@ -110,19 +123,57 @@ const mergeLegacyAutosave = (sessions) => {
 // Most recently saved first.
 export const loadSessions = () => mergeLegacyAutosave(readSessions());
 
-// An unchanged file resumes its session; an edited version of it still does,
-// as long as most of its keys are already in the saved rows.
+const hasKeyOverlap = (session, newKeys) => {
+  const savedKeys = new Set(session.translations.map((row) => row.key));
+  let shared = 0;
+  for (const key of newKeys) {
+    if (savedKeys.has(key)) shared += 1;
+  }
+  return shared / newKeys.length >= MIN_KEY_OVERLAP;
+};
+
+const jarPathSuffix = (name) => {
+  const sep = name.indexOf(" · ");
+  return sep === -1 ? null : name.slice(sep + 3);
+};
+
+const normalizedModBase = (name) => {
+  const file = name.split(" · ")[0].replace(/\.(jar|json|lang)$/i, "").toLowerCase();
+  return file
+    .replace(
+      /[-_.\s]+(?:v?\d+(?:\.\d+)*|forge|neoforge|fabric|quilt|mc\d[\w.]*|alpha|beta|rc\d*|snapshot|universal|all|dev|build\d*)(?=$|[-_+.\s]).*/i,
+      ""
+    )
+    .replace(/[-_.\s]+$/, "");
+};
+
+// An unchanged file resumes its session; an edited version or a bumped .jar
+// still does when the name, jar lang path suffix, or mod base matches and at
+// least MIN_KEY_OVERLAP of the new keys exist in the saved rows.
 export const findResumableSession = (sessions, name, content) => {
   const newKeys = Object.keys(content);
   if (newKeys.length === 0) return null;
-  return (
-    sessions.find((session) => {
-      if (session.name !== name) return false;
-      const savedKeys = new Set(session.translations.map((row) => row.key));
-      const shared = newKeys.filter((key) => savedKeys.has(key)).length;
-      return shared / newKeys.length >= MIN_KEY_OVERLAP;
-    }) ?? null
-  );
+
+  const exact = sessions.find((session) => session.name === name && hasKeyOverlap(session, newKeys));
+  if (exact) return exact;
+
+  const suffix = jarPathSuffix(name);
+  if (suffix) {
+    const bySuffix = sessions.find(
+      (session) => jarPathSuffix(session.name) === suffix && hasKeyOverlap(session, newKeys)
+    );
+    if (bySuffix) return bySuffix;
+  }
+
+  const base = normalizedModBase(name);
+  if (base) {
+    const byBase = sessions.find(
+      (session) => normalizedModBase(session.name) === base && hasKeyOverlap(session, newKeys)
+    );
+    if (byBase) return byBase;
+  }
+
+  return null;
 };
 
 // When the browser's quota is exhausted, older sessions make room for the one

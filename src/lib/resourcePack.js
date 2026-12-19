@@ -6,6 +6,7 @@ import { applyPatchouliTranslations, bookKey, isBookKey, parseBookKey } from "./
 // part is [major, minor]; min/max_format accept that form.
 // Formats verified against minecraft.wiki/w/Pack_format.
 export const RESOURCE_PACK_FORMATS = [
+  ["1.12.2", "1.12.2", 3], ["1.13", "1.14.4", 4], ["1.15", "1.16.1", 5],
   ["1.16.2", "1.16.5", 6], ["1.17", "1.17.1", 7], ["1.18", "1.18.2", 8],
   ["1.19", "1.19.2", 9], ["1.19.3", "1.19.3", 12], ["1.19.4", "1.19.4", 13],
   ["1.20", "1.20.1", 15], ["1.20.2", "1.20.2", 18], ["1.20.3", "1.20.4", 22],
@@ -61,16 +62,30 @@ const lowerBoundVersion = (range) => (/^\s*(?:[[(]\s*,|<)/.test(range ?? "") ? n
 
 const fabricMinecraftRange = (fabricModJson) => {
   try {
-    const dependency = JSON.parse(fabricModJson)?.depends?.minecraft;
+    const dependency = JSON.parse(fabricModJson.replace(/^\uFEFF/, ""))?.depends?.minecraft;
     return [dependency].flat().find((range) => typeof range === "string") ?? null;
   } catch {
     return null;
   }
 };
 
+const quiltMinecraftRange = (quiltModJson) => {
+  try {
+    const depends = JSON.parse(quiltModJson.replace(/^\uFEFF/, ""))?.quilt_loader?.depends;
+    if (!Array.isArray(depends)) return null;
+    const minecraft = depends.find((dep) => dep && typeof dep === "object" && dep.id === "minecraft");
+    return [minecraft?.versions].flat().find((range) => typeof range === "string") ?? null;
+  } catch {
+    return null;
+  }
+};
+
 // Inputs are raw file texts or null. Returns a row id or null.
-export const inferMinecraftVersion = ({ modsToml = null, fabricModJson = null }) => {
-  const range = (modsToml && tomlMinecraftRange(modsToml)) || (fabricModJson && fabricMinecraftRange(fabricModJson));
+export const inferMinecraftVersion = ({ modsToml = null, fabricModJson = null, quiltModJson = null }) => {
+  const range =
+    (modsToml && tomlMinecraftRange(modsToml)) ||
+    (fabricModJson && fabricMinecraftRange(fabricModJson)) ||
+    (quiltModJson && quiltMinecraftRange(quiltModJson));
   const version = lowerBoundVersion(range);
   return version ? (versionRowFor(version)?.id ?? null) : null;
 };
@@ -158,8 +173,9 @@ const groupBookRows = (translations) => {
 // translated, and a page whose translation breaks its Markdown structure is
 // left out.
 export const buildResourcePackFiles = async ({ translations, pack, description, bookSources = null }) => {
+  const formatRow = versionRowFor(pack.mcVersion) ?? versionRowFor(DEFAULT_MC_VERSION);
   const files = {
-    "pack.mcmeta": toJson(packMcmeta(versionRowFor(pack.mcVersion).format, description)),
+    "pack.mcmeta": toJson(packMcmeta(formatRow.format, description)),
   };
   const langObject = createTranslationObject(translations);
   if (Object.keys(langObject).length > 0) {

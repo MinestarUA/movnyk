@@ -107,7 +107,13 @@ const unquoteYaml = (scalar) => {
     try {
       return JSON.parse(scalar);
     } catch {
-      return null;
+      try {
+        // YAML double-quoted strings allow \' and "\ " escapes that JSON.parse rejects.
+        const normalized = scalar.replace(/\\(\\|'| )/g, (match, ch) => (ch === "\\" ? match : ch));
+        return JSON.parse(normalized);
+      } catch {
+        return null;
+      }
     }
   }
   return scalar.startsWith("'") ? scalar.slice(1, -1).replaceAll("''", "'") : scalar;
@@ -147,10 +153,13 @@ export const extractGuideUnits = (path, rawText) => {
   return units;
 };
 
+const escapeTablePipes = (text) =>
+  text.replace(/(\\*)\|/g, (match, slashes) => (slashes.length % 2 === 0 ? `${slashes}\\|` : match));
+
 const printed = (kind, translated) => {
-  const oneLine = translated.replace(/\s*\n\s*/g, " ").trim();
+  const oneLine = translated.replace(/\s*[\r\n]+\s*/g, " ").trim();
   if (kind === "title") return yamlScalar(oneLine);
-  return kind === "cell" ? oneLine.replace(/(?<!\\)\|/g, "\\|") : oneLine;
+  return kind === "cell" ? escapeTablePipes(oneLine) : oneLine;
 };
 
 // translatedByKey: Map<key, translated text>. Units without a translation stay as written.
