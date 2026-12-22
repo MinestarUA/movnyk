@@ -199,7 +199,8 @@ const Sidebar = ({
       }`}
     >
       {isDraggingFile && <FileDropOverlay>Відпустіть файл, щоб імпортувати переклад</FileDropOverlay>}
-      <div className="flex h-full w-[260px] flex-col gap-3 overflow-y-auto px-3 pb-4 pt-3">
+      {/* The column scrolls; without shrink-0 it would first squash the controls of fixed height */}
+      <div className="flex h-full w-[260px] flex-col gap-3 overflow-y-auto px-3 pb-4 pt-3 [&>*]:shrink-0">
         <div className="flex items-center justify-between">
           <div className="text-base font-semibold tracking-tight">Дії</div>
           <button
