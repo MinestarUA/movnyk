@@ -699,9 +699,12 @@ const EditorScreen = ({
   // that is still pending. Programmatic changes flush the batch, so a pending
   // one always comes from input events. It is lost with the field itself, which
   // leaves the page when its row is scrolled away.
-  const isBrowserUndoActive = (field) => {
+  const isBrowserUndoActive = (field, isUndo) => {
     const batch = manualBatchRef.current;
-    return batch?.field === field && field.value !== batch.changes.get(batch.key).before.translated;
+    if (batch?.field !== field) return false;
+    // Text back at its start by hand, not by undo, can still be brought back.
+    const hasTypingLeft = isUndo && !batch.beforeBrowserUndo;
+    return hasTypingLeft || field.value !== batch.changes.get(batch.key).before.translated;
   };
 
   // With the editor's history run out, the browser may still hold steps that no
@@ -850,7 +853,7 @@ const EditorScreen = ({
         const isUndo = isZ && !e.shiftKey;
         const isRedo = isZ ? e.shiftKey : matchesKey(e, "KeyY", "y", "н", 89);
         if (isUndo || isRedo) {
-          if (isTranslationField && isBrowserUndoActive(active)) return;
+          if (isTranslationField && isBrowserUndoActive(active, isUndo)) return;
           const isDone = (isUndo ? undo : redo)({ focusField: true });
           if (isDone || isBrowserUndoStale()) e.preventDefault();
           return;
@@ -1207,18 +1210,35 @@ const EditorScreen = ({
       setTranslations(next);
 
       if (!manualBatchRef.current) {
-        manualBatchRef.current = { key: target.key, field, changes: new Map(), beforeBrowserUndo: null };
+        manualBatchRef.current = {
+          key: target.key,
+          field,
+          changes: new Map(),
+          beforeBrowserUndo: null,
+          isDeletedByHand: false,
+        };
         // Redoing over a new edit would bring back text it was not based on.
         historyRef.current = { ...historyRef.current, future: [] };
         syncHistoryMeta();
       }
       const batch = manualBatchRef.current;
-      if (inputType === "historyUndo") {
-        batch.beforeBrowserUndo ??= new Map(batch.changes);
+      // An undo from the context menu can open a batch, which then has nothing to restore.
+      if (inputType === "historyUndo" && batch.changes.size > 0) {
+        const current = batch.changes.get(batch.key);
+        if (!batch.beforeBrowserUndo) {
+          batch.isDeletedByHand = current.after.translated === current.before.translated;
+        }
+        // Undoing a deletion first brings the text back, so redo must restore the
+        // fullest text on the way, not the empty end of the batch.
+        const undoneText = batch.beforeBrowserUndo?.get(batch.key).after.translated;
+        const isFuller = batch.isDeletedByHand && current.after.translated.length > undoneText?.length;
+        if (!batch.beforeBrowserUndo || isFuller) batch.beforeBrowserUndo = new Map(batch.changes);
       } else if (inputType !== "historyRedo") {
         batch.beforeBrowserUndo = null;
       }
       mergeChanges(batch.changes, changes);
+      const isAllRedone = inputType === "historyRedo" && !browserUndoneChanges(batch);
+      if (isAllRedone) batch.beforeBrowserUndo = null;
       setPendingManualMeta({
         canUndo: netChanges(batch.changes) !== null,
         canRedo: Boolean(browserUndoneChanges(batch)),
