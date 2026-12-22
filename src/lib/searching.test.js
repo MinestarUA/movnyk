@@ -163,6 +163,7 @@ describe("replaceInTranslation", () => {
   it.each([
     ["З каменю", "Із каменю"],
     ["ЗРОБЛЕНО З КАМЕНЮ", "ЗРОБЛЕНО ІЗ КАМЕНЮ"],
+    ["З КАМЕНЮ %s", "ІЗ КАМЕНЮ %s"],
   ])("reads the case of a one-letter match from the text around it: %s", (text, expected) => {
     expect(replaceInTranslation(text, "з", "із", { preserveCase: true, wholeWord: true })).toBe(expected);
   });

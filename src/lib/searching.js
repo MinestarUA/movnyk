@@ -3,6 +3,7 @@
 // space-preserving queries by default, and case-preserving replacement.
 
 import { bookRowLabel, isBookKey } from "./patchouli";
+import { CORE_SYNTAX, tokenizeString } from "./tokens";
 import { isTranslatable } from "./translations";
 
 const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -117,8 +118,8 @@ const expandGroupNumber = (digits, groups) => {
   return null;
 };
 
-// `context` is the text around the match: a one-letter match ("З") is all caps
-// only when that text is, otherwise it is just a capitalised word.
+// `context` is the plain text around the match: a one-letter match ("З") is all
+// caps only when that text is, otherwise it is just a capitalised word.
 export const applyCase = (match, replacement, context) => {
   if (!match || !replacement) return replacement;
   const isUpper = match === match.toUpperCase() && match !== match.toLowerCase();
@@ -217,10 +218,16 @@ const expandReplacement = (args, replacement) => {
   return out;
 };
 
+const plainText = (text, syntax) =>
+  tokenizeString(text, syntax)
+    .filter(({ type }) => type === "text")
+    .map(({ value }) => value)
+    .join("");
+
 const compileReplacer = (
   query,
   replacement,
-  { regex = false, caseSensitive = false, wholeWord = false, preserveCase = false } = {}
+  { regex = false, caseSensitive = false, wholeWord = false, preserveCase = false, syntax = CORE_SYNTAX } = {}
 ) => {
   if (query == null || query === "") return null;
   let re;
@@ -233,7 +240,9 @@ const compileReplacer = (
     const substituted = regex ? expandReplacement(args, replacement) : replacement;
     if (!preserveCase) return substituted;
     const { match, offset, fullStr } = replaceArgs(args);
-    return applyCase(match, substituted, fullStr.slice(0, offset) + fullStr.slice(offset + match.length));
+    const before = plainText(fullStr.slice(0, offset), syntax);
+    const after = plainText(fullStr.slice(offset + match.length), syntax);
+    return applyCase(match, substituted, before + after);
   };
   return { re, replaceMatch };
 };
