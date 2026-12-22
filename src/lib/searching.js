@@ -117,10 +117,17 @@ const expandGroupNumber = (digits, groups) => {
   return null;
 };
 
-export const applyCase = (match, replacement) => {
+// `context` is the text around the match: a one-letter match ("З") is all caps
+// only when that text is, otherwise it is just a capitalised word.
+export const applyCase = (match, replacement, context) => {
   if (!match || !replacement) return replacement;
   const isUpper = match === match.toUpperCase() && match !== match.toLowerCase();
-  if (isUpper) return replacement.toUpperCase();
+  if (isUpper) {
+    const isSingleLetter = match.match(/\p{L}/gu)?.length === 1;
+    return isSingleLetter && /\p{Ll}/u.test(context)
+      ? replacement.replace(/\p{L}/u, (letter) => letter.toUpperCase())
+      : replacement.toUpperCase();
+  }
   // Capitals the user typed into the replacement are deliberate (proper nouns,
   // acronyms), so a lower-cased match leaves them alone.
   const replacementIsCased = /\p{Lu}/u.test(replacement);
@@ -224,7 +231,9 @@ const compileReplacer = (
   }
   const replaceMatch = (...args) => {
     const substituted = regex ? expandReplacement(args, replacement) : replacement;
-    return preserveCase ? applyCase(args[0], substituted) : substituted;
+    if (!preserveCase) return substituted;
+    const { match, offset, fullStr } = replaceArgs(args);
+    return applyCase(match, substituted, fullStr.slice(0, offset) + fullStr.slice(offset + match.length));
   };
   return { re, replaceMatch };
 };

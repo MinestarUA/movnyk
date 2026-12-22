@@ -52,7 +52,7 @@ describe("systemPromptFor", () => {
 describe("gemini API key header", () => {
   it("sends x-goog-api-key header instead of ?key= query param", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
-      if (String(url).endsWith("/models")) {
+      if (new URL(url).pathname.endsWith("/models")) {
         return jsonResponse({ models: [{ name: "models/test", supportedGenerationMethods: ["generateContent"] }] });
       }
       return jsonResponse(candidateJson({ test_key: "Привіт", a: "А" }));

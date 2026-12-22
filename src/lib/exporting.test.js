@@ -26,6 +26,14 @@ describe("createTranslationObject", () => {
     });
   });
 
+  it("omits a translation of only spaces unless the original is blank too", () => {
+    const translations = [
+      { key: "item.apple", original: "Apple", translated: "  " },
+      { key: "gui.spacer", original: " ", translated: "  " },
+    ];
+    expect(createTranslationObject(translations)).toEqual({ "gui.spacer": "  " });
+  });
+
   it("leaves guidebook rows to the book files", () => {
     const translations = [
       { key: "book:assets/a/patchouli_books/b/en_us/entries/x.json#/name", original: "E", translated: "Е" },

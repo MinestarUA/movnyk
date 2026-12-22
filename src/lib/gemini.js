@@ -62,6 +62,9 @@ const cleanJson = (raw) => {
   return match ? match[1].trim() : trimmed;
 };
 
+const isKeyError = (status, rawBody) =>
+  status === 401 || (status === 400 && /API key not valid|API key expired|API_KEY_INVALID/i.test(rawBody ?? ""));
+
 export const parseErrorMessage = (status, rawBody) => {
   let apiMessage;
   try {
@@ -71,7 +74,7 @@ export const parseErrorMessage = (status, rawBody) => {
     apiMessage = rawBody?.slice?.(0, 300) ?? "";
   }
 
-  if (status === 400 && /API key not valid/i.test(apiMessage)) {
+  if (isKeyError(status, rawBody)) {
     return "Недійсний ключ Gemini API. Перевірте його в налаштуваннях.";
   }
   if (status === 403) {
@@ -88,7 +91,7 @@ export const parseErrorMessage = (status, rawBody) => {
 
 const toGeminiError = (status, rawBody) => {
   const message = parseErrorMessage(status, rawBody);
-  const keyRefused = status === 403 || (status === 400 && /API key not valid/i.test(rawBody));
+  const keyRefused = status === 403 || isKeyError(status, rawBody);
   const error = keyRefused ? new ApiKeyError(message) : new Error(message);
   error.status = status;
   return error;
@@ -158,11 +161,9 @@ const extractJsonObject = (data) => {
   return parsed;
 };
 
-const requestGemini = async (body, { apiKey, model, signal }, attempt = 0) => {
-  const cleanModel = cleanModelId(model);
-  let response;
+const postGemini = async (body, { apiKey, model, signal }) => {
   try {
-    response = await fetch(`${ENDPOINT}/${encodeURIComponent(cleanModel)}:generateContent`, {
+    return await fetch(`${ENDPOINT}/${encodeURIComponent(cleanModelId(model))}:generateContent`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -177,6 +178,10 @@ const requestGemini = async (body, { apiKey, model, signal }, attempt = 0) => {
       cause: error,
     });
   }
+};
+
+const requestGemini = async (body, { apiKey, model, signal }, attempt = 0) => {
+  const response = await postGemini(body, { apiKey, model, signal });
 
   if ((response.status === 429 || response.status === 503) && attempt < MAX_RETRIES) {
     const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("Retry-After"));
@@ -197,7 +202,8 @@ export const fetchAvailableGeminiModels = async (rawKey) => {
   const apiKey = rawKey?.trim();
   if (!apiKey) return [];
   try {
-    const response = await fetch(ENDPOINT, {
+    // The API returns only 50 models per page unless asked for more.
+    const response = await fetch(`${ENDPOINT}?pageSize=1000`, {
       headers: { "x-goog-api-key": apiKey },
     });
     if (!response.ok) return [];
@@ -221,21 +227,13 @@ export const fetchAvailableGeminiModels = async (rawKey) => {
 export const testGeminiConnection = async (rawKey, rawModel) => {
   const apiKey = rawKey?.trim();
   if (!apiKey) throw new Error("Введіть ключ Gemini API.");
-  const model = cleanModelId(rawModel);
 
   const body = {
     contents: [{ role: "user", parts: [{ text: "Ping" }] }],
     safetySettings: SAFETY_SETTINGS,
   };
 
-  const response = await fetch(`${ENDPOINT}/${encodeURIComponent(model)}:generateContent`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": apiKey,
-    },
-    body: JSON.stringify(body),
-  });
+  const response = await postGemini(body, { apiKey, model: rawModel });
 
   if (!response.ok) {
     const rawBody = await response.text();

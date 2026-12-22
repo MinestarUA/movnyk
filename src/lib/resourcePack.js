@@ -109,7 +109,7 @@ export const defaultPack = (sessionName, keys) => ({
   language: DEFAULT_LANGUAGE,
 });
 
-export const packTitle = (sessionName) => sessionName.split(" · ")[0].replace(/\.(jar|json)$/i, "");
+export const packTitle = (sessionName) => sessionName.split(" · ")[0].replace(/\.(jar|json|lang)$/i, "");
 
 export const packFileBase = (sessionName) => {
   const base = packTitle(sessionName).replace(/[^\p{L}\p{N}._-]+/gu, "_");
@@ -204,7 +204,10 @@ export const buildResourcePackFiles = async ({ translations, pack, description, 
       }
       files[guideTargetPath(path, pack.language)] = page;
     } else {
-      const json = applyPatchouliTranslations(JSON.parse(bookSources[path]), translated);
+      const json = applyPatchouliTranslations(
+        JSON.parse(bookSources[path].replace(/^\uFEFF/, "")),
+        translated
+      );
       files[patchouliTargetPath(path, pack.language)] = toJson(json);
     }
     bookFileCount += 1;

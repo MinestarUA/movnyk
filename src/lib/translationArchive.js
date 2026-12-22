@@ -35,7 +35,7 @@ const kindSequence = (units) => units.map(({ kind }) => kind).join();
 
 const parseJsonOrNull = (text) => {
   try {
-    return JSON.parse(text);
+    return JSON.parse(text.replace(/^\uFEFF/, ""));
   } catch {
     return null;
   }

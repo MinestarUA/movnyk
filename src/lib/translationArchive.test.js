@@ -31,8 +31,8 @@ describe("translationsFromArchive", () => {
     expect((await run(files, [])).values).toEqual({ "item.a": "А", "item.b": "Б" });
   });
 
-  it("reads Patchouli values at the pointers of the en_us rows", async () => {
-    const translated = JSON.stringify({ name: "Назва", pages: [{ text: "Текст" }] });
+  it("reads Patchouli values at the pointers of the en_us rows, past a byte-order mark", async () => {
+    const translated = "\uFEFF" + JSON.stringify({ name: "Назва", pages: [{ text: "Текст" }] });
     const result = await run({ "assets/a/patchouli_books/g/uk_ua/entries/e.json": translated }, [
       `book:${entry}#/name`,
       `book:${entry}#/pages/0/text`,

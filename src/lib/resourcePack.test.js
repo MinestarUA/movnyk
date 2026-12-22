@@ -137,6 +137,11 @@ describe("buildResourcePackFiles with books", () => {
   const build = async (translations, bookSources) =>
     buildResourcePackFiles({ translations, pack, description: "d", bookSources });
 
+  it("reads a source file that starts with a byte-order mark", async () => {
+    const result = await build([bookRow(otherPath, "/name", "Інший")], { [otherPath]: `\uFEFF${sources[otherPath]}` });
+    expect(JSON.parse(result.files["assets/a/patchouli_books/b/uk_ua/entries/y.json"])).toEqual({ name: "Інший" });
+  });
+
   it("counts a fully translated file as not partial and reports no missing sources", async () => {
     const translations = [bookRow(otherPath, "/name", "Інший")];
     const result = await build(translations, sources);

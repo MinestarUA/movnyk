@@ -5,7 +5,12 @@
 
 import { CORE_SYNTAX, tokenizeString } from "./tokens";
 
-const TRAILING_PUNCT = /(\.{3}|…|[.!?:;])$/;
+const TRAILING_MARKS = /[.…!?:;]+$/;
+const TRAILING_CLOSERS = /[\s"'”“’‘»›)\]}>]+$/;
+// "[word]" and "<word>" read as text at the end of a string, unlike "%s" or "§r".
+const BRACKETED_WORD = /^(?:\[[\w.-]+\]|<[\w.-]+>)$/;
+// %n and %% take no argument.
+const PRINTF_ARGUMENT = /^%(?:(\d+)\$)?([-+0#,]*\d*(?:\.\d+)?[sdfFeEgGxXoaAbBhHcC])$/;
 const LEAD_WS = /^\s+/;
 const TRAIL_WS = /\s+$/;
 const FIRST_LETTER = /\p{L}/u;
@@ -126,21 +131,49 @@ const replaceInPlainText = (value, syntax, regex, replacement) =>
     .map((part) => (part.type === "text" ? part.value.replace(regex, replacement) : part.value))
     .join("");
 
-// Splits "Text!  " into { body: "Text", punct: "!" }. Callers pass token-blanked
-// text, so a trailing "§r" or "%s" counts as trailing whitespace.
-const splitTrailing = (text) => {
+const trailingMarks = (text) => (text.match(TRAILING_MARKS) || [""])[0];
+
+// Splits "Text?!  " into { body: "Text", punct: "?!" } and also reads the marks
+// inside closing quotes and brackets: innerPunct of "«Text!»" is "!". A trailing
+// "§r" or "%s" counts as whitespace. Offsets in `body` match the original text.
+const splitTrailing = (parts) => {
+  const text = parts
+    .map(({ type, value }) => {
+      if (type === "text") return value;
+      return (type === "placeholder" && BRACKETED_WORD.test(value) ? "x" : " ").repeat(value.length);
+    })
+    .join("");
   const trimmed = text.trimEnd();
-  const punct = (trimmed.match(TRAILING_PUNCT) || [""])[0];
-  return { body: trimmed.slice(0, trimmed.length - punct.length), punct };
+  const punct = trailingMarks(trimmed);
+  return {
+    body: trimmed.slice(0, trimmed.length - punct.length),
+    punct,
+    innerPunct: trailingMarks(text.replace(TRAILING_CLOSERS, "")),
+  };
 };
 
 // Replaces the trailing mark while keeping trailing tokens and whitespace.
 const withTrailingPunct = (punct, syntax) => (value) => {
-  const { body, punct: current } = splitTrailing(blankTokens(tokenizeString(value, syntax)));
+  const { body, punct: current } = splitTrailing(tokenizeString(value, syntax));
   return value.slice(0, body.length) + punct + value.slice(body.length + current.length);
 };
 
-const normalizeEllipsis = (punct) => (punct === "..." ? "…" : punct);
+// Which marks a run holds, whatever their order or repetition: "?!" equals "!?"
+// and "!!!" equals "!". Exactly two dots are a typo, not an ellipsis.
+const markKinds = (punct) =>
+  punct === ".." ? punct : [...new Set(punct.replace(/\.{2,}/g, "…"))].sort().join("");
+
+const sameMarks = (a, b) => markKinds(a) === markKinds(b);
+
+// Same-length text where a digit stands for every placeholder and a space for any
+// other token, to see what a letter is attached to ("1st", "%sth", "1-й").
+const blankForAttachment = (parts) =>
+  parts
+    .map(({ type, value }) => {
+      if (type === "text") return value;
+      return (type === "placeholder" ? "0" : " ").repeat(value.length);
+    })
+    .join("");
 
 const isUpper = (ch) => ch.toUpperCase() === ch && ch.toLowerCase() !== ch;
 
@@ -195,10 +228,32 @@ const removeLastTokens = (value, code, count, syntax, type) => {
   return parts.map((part) => part.value).join("");
 };
 
-const tokenCountIssues = (origParts, transParts, syntax) => {
+const isPrintf = ({ type, value }) => type === "placeholder" && PRINTF_ARGUMENT.test(value);
+
+// The arguments a text prints, in a comparable form: "%s %s" and "%2$s %1$s"
+// both print arguments 1 and 2 as strings.
+const printfArguments = (parts) => {
+  let plainCount = 0;
+  return parts
+    .filter(isPrintf)
+    .map(({ value }) => {
+      const [, index, specifier] = value.match(PRINTF_ARGUMENT);
+      return `${index ? Number(index) : (plainCount += 1)}$${specifier}`;
+    })
+    .sort()
+    .join(" ");
+};
+
+const tokenCountIssues = (allOrigParts, allTransParts, syntax) => {
   const issues = [];
-  const origCounts = countTokens(origParts, syntax);
-  const transCounts = countTokens(transParts, syntax);
+  const samePrintf = printfArguments(allOrigParts) === printfArguments(allTransParts);
+  const comparable = (parts) => (samePrintf ? parts.filter((part) => !isPrintf(part)) : parts);
+  const origCounts = countTokens(comparable(allOrigParts), syntax);
+  const transCounts = countTokens(comparable(allTransParts), syntax);
+  // While a printf token is missing, an "extra" one may be its rewritten form.
+  const isPrintfMissing = [...origCounts].some(
+    ([value, { count, type }]) => isPrintf({ type, value }) && count > (transCounts.get(value)?.count ?? 0)
+  );
 
   for (const [value, { count, type, extension }] of origCounts) {
     const transCount = transCounts.get(value)?.count ?? 0;
@@ -253,7 +308,9 @@ const tokenCountIssues = (origParts, transParts, syntax) => {
             : `Зайвий заповнювач: ${code} (×${extra})`,
         severity: "warning",
         token: code,
-        fix: (value) => removeLastTokens(value, code, extra, syntax, "placeholder"),
+        ...(!(isPrintfMissing && isPrintf({ type, value: code })) && {
+          fix: (value) => removeLastTokens(value, code, extra, syntax, "placeholder"),
+        }),
       });
     }
   }
@@ -354,11 +411,13 @@ export const checkTranslationQA = (original, translated, syntax = CORE_SYNTAX, k
     });
   }
 
-  // 3. Trailing punctuation mismatch ("..." and "…" count as the same mark)
-  const origPunct = splitTrailing(origText).punct;
-  const transPunct = splitTrailing(transText).punct;
+  // 3. Trailing punctuation mismatch, whether the marks stand inside or outside a closing quote
+  const { punct: origPunct, innerPunct: origInnerPunct } = splitTrailing(origParts);
+  const { punct: transPunct, innerPunct: transInnerPunct } = splitTrailing(transParts);
 
-  if (origPunct && !transPunct) {
+  if (sameMarks(origPunct, transPunct) || sameMarks(origInnerPunct, transInnerPunct)) {
+    // Nothing to report.
+  } else if (origPunct && !transPunct) {
     issues.push({
       id: "missing-trailing-punct",
       message: `Відсутній розділовий знак у кінці («${origPunct}»)`,
@@ -372,7 +431,7 @@ export const checkTranslationQA = (original, translated, syntax = CORE_SYNTAX, k
       severity: "warning",
       fix: withTrailingPunct("", syntax),
     });
-  } else if (origPunct && normalizeEllipsis(origPunct) !== normalizeEllipsis(transPunct)) {
+  } else {
     issues.push({
       id: "mismatched-trailing-punct",
       message: `Розділовий знак у кінці («${transPunct}») не збігається з оригіналом («${origPunct}»)`,
@@ -381,11 +440,19 @@ export const checkTranslationQA = (original, translated, syntax = CORE_SYNTAX, k
     });
   }
 
-  // 4. Capitalization of first letter (skipping possessive "'s" after a token)
+  // 4. Capitalization of first letter (skipping possessive "'s" after a token).
+  // A letter attached to a number ("1st", "1-й") does not start the text.
   const origFirst = blankForCapitalization(origParts).match(FIRST_LETTER);
   const transFirst = blankForCapitalization(transParts).match(FIRST_LETTER);
 
-  if (origFirst && transFirst) {
+  const origIsAttached =
+    origFirst &&
+    !isUpper(origFirst[0]) &&
+    /\d$/.test(blankForAttachment(origParts).slice(0, origFirst.index));
+  const transIsAttached =
+    transFirst && /\d-?$/.test(blankForAttachment(transParts).slice(0, transFirst.index));
+
+  if (origFirst && transFirst && !origIsAttached && !transIsAttached) {
     const origIsUpper = isUpper(origFirst[0]);
     const transIsUpper = isUpper(transFirst[0]);
 

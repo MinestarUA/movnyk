@@ -160,6 +160,13 @@ describe("replaceInTranslation", () => {
     ).toBe("ORANGE orange Orange");
   });
 
+  it.each([
+    ["З каменю", "Із каменю"],
+    ["ЗРОБЛЕНО З КАМЕНЮ", "ЗРОБЛЕНО ІЗ КАМЕНЮ"],
+  ])("reads the case of a one-letter match from the text around it: %s", (text, expected) => {
+    expect(replaceInTranslation(text, "з", "із", { preserveCase: true, wholeWord: true })).toBe(expected);
+  });
+
   it("keeps capitals typed into a multi-word replacement for a title-cased match", () => {
     expect(
       replaceInTranslation("The Sword", "sword", "Iron Blade", { preserveCase: true })

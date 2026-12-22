@@ -148,6 +148,31 @@ describe("qa linter", () => {
     expect(ids("a\\nb", "а\\nб\\n")).not.toContain("extra-token-\\n");
   });
 
+  // [original, translation, issue ids, translation after every offered fix]
+  it.each([
+    ['Unknown player: "%s"', "Невідомий гравець: «%s»", []],
+    ["Temperature (max)", "Температура (макс.)", []],
+    ["Energy (avg.)", "Енергія (середня)", []],
+    ["Have fun", "Гарної гри :)", []],
+    ["Wow!!!", "Ого!", []],
+    ["What?...", "Що?..", []],
+    ['He said "hello."', "Він сказав «привіт».", []],
+    ["1st Slot", "1-й слот", []],
+    ["1st Slot", "Перший слот", []],
+    ["First Slot", "1-й слот", []],
+    ["%s was given %s", "%2$s отримано гравцем %1$s", []],
+    ["What?!", "Що.", ["mismatched-trailing-punct"], "Що?!"],
+    ["Loading...", "Завантаження..", ["mismatched-trailing-punct"], "Завантаження..."],
+    ["Go to «Base»!", "До «Бази»", ["missing-trailing-punct"], "До «Бази»!"],
+    ["Press [Use]", "Натисніть [Use]!!", ["extra-trailing-punct"], "Натисніть [Use]"],
+    ["Status: [Enabled]", "Стан: [Увімкнено]", ["missing-token-[Enabled]"]],
+    ["%s and %d", "%1$s та %1$s", ["missing-token-%s", "missing-token-%d", "extra-token-%1$s"]],
+  ])("%j → %j: %j", (original, translated, expectedIds, fixed = translated) => {
+    const issues = checkTranslationQA(original, translated);
+    expect(issues.map((i) => i.id)).toEqual(expectedIds);
+    expect(issues.reduce((text, { fix }) => fix?.(text) ?? text, translated)).toBe(fixed);
+  });
+
   it("detects missing extension token even when it is a substring of a placeholder", () => {
     const malum = getSyntax(["malum"]);
     expect(checkTranslationQA("$s test", "%1$s тест", malum).some((i) => i.id === "missing-token-$s")).toBe(
