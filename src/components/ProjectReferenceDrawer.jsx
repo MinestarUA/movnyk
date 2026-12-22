@@ -2,6 +2,7 @@ import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { compileQuery, itemMatches } from "../lib/searching";
 import CloseButton from "./CloseButton";
 import FormattedText from "./FormattedText";
+import useCopyToClipboard from "./useCopyToClipboard";
 
 const BookIcon = () => (
   <svg
@@ -23,6 +24,7 @@ const BookIcon = () => (
 
 const ProjectReferenceDrawer = ({
   isOpen,
+  isOverlay = false,
   onClose,
   translations,
   onNavigateToRow,
@@ -33,6 +35,7 @@ const ProjectReferenceDrawer = ({
 }) => {
   const [copiedKey, setCopiedKey] = useState(null);
   const copiedTimerRef = useRef(null);
+  const copyToClipboard = useCopyToClipboard();
   // The input mounts and unmounts with the drawer, so the parent's ref is set
   // from the input itself rather than once at mount, when it is still null.
   const setInputRef = useCallback(
@@ -67,8 +70,8 @@ const ProjectReferenceDrawer = ({
 
   if (!isOpen) return null;
 
-  const handleCopy = (text, id) => {
-    navigator.clipboard?.writeText(text);
+  const handleCopy = async (text, id) => {
+    if (!(await copyToClipboard(text))) return;
     setCopiedKey(id);
     clearTimeout(copiedTimerRef.current);
     copiedTimerRef.current = setTimeout(() => setCopiedKey(null), 1500);
@@ -77,7 +80,9 @@ const ProjectReferenceDrawer = ({
   return (
     <aside
       data-reference-drawer="true"
-      className="z-[5] flex h-full w-80 md:w-96 shrink-0 flex-col overflow-hidden border-l border-base-content/15 bg-base-200/75 p-3.5 shadow-[-4px_0_16px_rgba(0,0,0,0.25)] backdrop-blur-[14px]"
+      className={`z-[5] flex h-full w-80 md:w-96 shrink-0 flex-col overflow-hidden border-l border-base-content/15 p-3.5 shadow-[-4px_0_16px_rgba(0,0,0,0.25)] ${
+        isOverlay ? "bg-base-200" : "bg-base-200/75 backdrop-blur-[14px]"
+      }`}
       style={{ boxSizing: "border-box" }}
     >
       <div className="flex items-center justify-between border-b border-base-content/15 pb-3">
@@ -202,7 +207,7 @@ const ProjectReferenceDrawer = ({
                     <button
                       type="button"
                       className="btn btn-xs btn-neutral h-6 min-h-0 gap-1 px-1.5 text-[10px]"
-                      title="Перейти до цього рядка у редакторі (без закриття довідника)"
+                      title="Перейти до цього рядка у редакторі"
                       onClick={() => onNavigateToRow(item.key)}
                     >
                       Перейти
@@ -220,7 +225,7 @@ const ProjectReferenceDrawer = ({
               </div>
 
               {item.translated ? (
-                <div className="rounded border border-base-content/8 bg-base-200/80 p-1.5 font-sans text-xs text-primary-content">
+                <div className="rounded border border-base-content/10 bg-base-200/80 p-1.5 font-sans text-xs text-primary-content">
                   <FormattedText text={item.translated} queryRe={queryRe} />
                 </div>
               ) : (

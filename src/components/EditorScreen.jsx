@@ -12,10 +12,10 @@ import { useToast } from "./Toast";
 import { loadSettings, saveSettings, hasApiKey, buildSearchPrompt } from "../lib/settings";
 import { translateAll, translateSingle } from "../lib/ai";
 import { ApiKeyError } from "../lib/apiErrors";
-import { mergeLangFile } from "../lib/importing";
+import { mergeLangFile, NO_ROWS_IN_FILE } from "../lib/importing";
 import { readJar } from "../lib/jar";
 import { collectTranslationFiles, translationsFromArchive } from "../lib/translationArchive";
-import { saveSession } from "../lib/sessions";
+import { MAX_SESSIONS, saveSession } from "../lib/sessions";
 import { loadBookSources } from "../lib/bookSources";
 import { levelForProgress } from "../lib/rewards";
 import { useLevelUps } from "../lib/useLevelUps";
@@ -33,7 +33,7 @@ import {
   planWithSyncedFollowers,
 } from "../lib/translations";
 import ProjectReferenceDrawer from "./ProjectReferenceDrawer";
-import { applyNewLangOriginal } from "../lib/originalUpdate";
+import { applyNewLangOriginal, describeOriginalUpdate } from "../lib/originalUpdate";
 import {
   compileQuery,
   isFindShortcut,
@@ -112,6 +112,9 @@ const QA_CHIP = {
 
 const MAX_HISTORY = 50;
 
+// Below Tailwind's `lg` the side panels lie over the list instead of beside it.
+const NARROW_SCREEN = "(max-width: 1023px)";
+
 const diffRows = (prev, next) => {
   if (prev === next || prev.length !== next.length) return null;
   const changes = [];
@@ -133,8 +136,28 @@ const diffRows = (prev, next) => {
   return changes.length > 0 ? changes : null;
 };
 
-const applyHistoryEntry = (rows, entry, side) => {
-  const byKey = new Map(entry.map((c) => [c.key, c[side]]));
+// The changes a finished batch of edits leaves behind: rows that ended where
+// they began are dropped. Null when nothing is left.
+const netChanges = (changes) => {
+  const changed = [...changes.values()].filter(
+    ({ before, after }) =>
+      before.translated !== after.translated ||
+      before.confirmed !== after.confirmed ||
+      before.unsynced !== after.unsynced
+  );
+  return changed.length > 0 ? changed : null;
+};
+
+// Folds later changes into a batch, keeping the state each row had first.
+const mergeChanges = (batch, changes) => {
+  for (const change of changes) {
+    const existing = batch.get(change.key);
+    batch.set(change.key, existing ? { ...existing, after: change.after } : change);
+  }
+};
+
+const applyHistoryChanges = (rows, changes, side) => {
+  const byKey = new Map(changes.map((c) => [c.key, c[side]]));
   return rows.map((row) => {
     const snap = byKey.get(row.key);
     if (!snap) return row;
@@ -212,7 +235,7 @@ const SHORTCUTS = [
   ["Ctrl+F", "пошук"],
   ["Ctrl+Shift+F", "довідник проєкту"],
   ["Ctrl+D", "шукати виділене в довіднику"],
-  ["Ctrl+Z / Ctrl+Y", "скасувати / повторити (поза полем)"],
+  ["Ctrl+Z / Ctrl+Y", "скасувати / повторити"],
   ["Tab", "прийняти автопідказку"],
   ["Alt+Z/X/C", "регістр"],
   ["Alt+Q", "попередження QA"],
@@ -245,9 +268,13 @@ const EditorScreen = ({
     if (typeof dismiss === "function") dismiss();
   }, []);
 
-  useEffect(() => () => {
-    abortRef.current?.abort();
-    dismissBulkToast();
+  useEffect(() => {
+    const suggestControllers = suggestControllersRef.current;
+    return () => {
+      abortRef.current?.abort();
+      for (const controller of suggestControllers) controller.abort();
+      dismissBulkToast();
+    };
   }, [dismissBulkToast]);
 
   const [translations, setTranslations] = useState(() =>
@@ -268,7 +295,8 @@ const EditorScreen = ({
     latestTranslationsRef.current = translations;
   }, [translations]);
 
-  // Undo/Redo history stack capped at MAX_HISTORY changed-row snapshots.
+  // Undo/Redo history stack capped at MAX_HISTORY entries: { key, changes },
+  // where `key` is the row the edit was made in, null for a bulk change.
   // historyRef avoids stale closures on rapid Ctrl+Z / Ctrl+Y presses.
   const historyRef = useRef({ past: [], future: [] });
   const [historyMeta, setHistoryMeta] = useState({ canUndo: false, canRedo: false });
@@ -283,8 +311,9 @@ const EditorScreen = ({
   }, []);
 
   const pushHistory = useCallback(
-    (entry) => {
-      if (!entry || entry.length === 0) return;
+    (changes, key = null) => {
+      if (!changes) return;
+      const entry = { key, changes };
       historyRef.current = {
         past: [...historyRef.current.past.slice(-(MAX_HISTORY - 1)), entry],
         future: [],
@@ -303,77 +332,26 @@ const EditorScreen = ({
 
   const flushManualBatch = useCallback(() => {
     const batch = manualBatchRef.current;
-    if (!batch || batch.changes.size === 0) {
-      manualBatchRef.current = null;
-      setHasPendingManualEdit(false);
-      return;
-    }
-    const entry = [...batch.changes.values()];
+    if (!batch) return;
     manualBatchRef.current = null;
     setHasPendingManualEdit(false);
-    pushHistory(entry);
+    pushHistory(netChanges(batch.changes), batch.key);
   }, [pushHistory]);
 
   const applyDiscreteChange = useCallback(
-    (transform) => {
+    (transform, key = null) => {
       flushManualBatch();
       const prev = latestTranslationsRef.current;
       const next = transform(prev);
-      const entry = diffRows(prev, next);
-      if (!entry) return prev;
+      const changes = diffRows(prev, next);
+      if (!changes) return prev;
       latestTranslationsRef.current = next;
       setTranslations(next);
-      pushHistory(entry);
+      pushHistory(changes, key);
       return next;
     },
     [flushManualBatch, pushHistory]
   );
-
-  const handleUndo = useCallback(() => {
-    if (manualBatchRef.current && manualBatchRef.current.changes.size > 0) {
-      const entry = [...manualBatchRef.current.changes.values()];
-      manualBatchRef.current = null;
-      setHasPendingManualEdit(false);
-      const prev = latestTranslationsRef.current;
-      const next = applyHistoryEntry(prev, entry, "before");
-      latestTranslationsRef.current = next;
-      setTranslations(next);
-      historyRef.current = {
-        past: historyRef.current.past,
-        future: [entry, ...historyRef.current.future].slice(0, MAX_HISTORY),
-      };
-      syncHistoryMeta();
-      return;
-    }
-    const { past, future } = historyRef.current;
-    if (past.length === 0) return;
-    const entry = past[past.length - 1];
-    const prev = latestTranslationsRef.current;
-    const next = applyHistoryEntry(prev, entry, "before");
-    latestTranslationsRef.current = next;
-    setTranslations(next);
-    historyRef.current = {
-      past: past.slice(0, -1),
-      future: [entry, ...future].slice(0, MAX_HISTORY),
-    };
-    syncHistoryMeta();
-  }, [syncHistoryMeta]);
-
-  const handleRedo = useCallback(() => {
-    flushManualBatch();
-    const { past, future } = historyRef.current;
-    if (future.length === 0) return;
-    const entry = future[0];
-    const prev = latestTranslationsRef.current;
-    const next = applyHistoryEntry(prev, entry, "after");
-    latestTranslationsRef.current = next;
-    setTranslations(next);
-    historyRef.current = {
-      past: [...past, entry].slice(-MAX_HISTORY),
-      future: future.slice(1),
-    };
-    syncHistoryMeta();
-  }, [flushManualBatch, syncHistoryMeta]);
 
   // Detected from the current lang originals, so applying a new original re-detects.
   const [detectedSyntaxIds, setDetectedSyntaxIds] = useState(() =>
@@ -417,18 +395,61 @@ const EditorScreen = ({
   const [filterQa, setFilterQa] = useState(false);
   const [scope, setScope] = useState("all"); // "all" | "lang" | a book root
   const [selectedKey, setSelectedKey] = useState(() => translations[0]?.key ?? null);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [isNarrow, setIsNarrow] = useState(() => window.matchMedia(NARROW_SCREEN).matches);
+  const [sidebarOpen, setSidebarOpen] = useState(!isNarrow);
   const [referenceDrawerOpen, setReferenceDrawerOpen] = useState(false);
+  const sidebarToggleRef = useRef(null);
+  const referenceToggleRef = useRef(null);
+  const panelsRef = useRef(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const shortcutsRef = useRef(null);
   const [referenceQuery, setReferenceQuery] = useState("");
   // Rows dropped from the editor by an original update. Not editable, but the
   // reference panel still finds their translations.
   const [removedRows, setRemovedRows] = useState(initialRemovedRows);
-  const [suggestingKey, setSuggestingKey] = useState(null);
+  const [suggestingKeys, setSuggestingKeys] = useState(() => new Set());
+  const suggestControllersRef = useRef(new Set());
   const wordAutocompleteEnabled = settings.wordAutocompleteEnabled !== false;
   const qaEnabled = settings.qaChecksEnabled !== false;
   const effectiveFilterQa = qaEnabled && filterQa;
+
+  useEffect(() => {
+    const media = window.matchMedia(NARROW_SCREEN);
+    const handleChange = () => {
+      setIsNarrow(media.matches);
+      if (media.matches) setSidebarOpen(false);
+    };
+    media.addEventListener("change", handleChange);
+    return () => media.removeEventListener("change", handleChange);
+  }, []);
+
+  // On a narrow screen only one side panel fits at a time.
+  const openSidebar = () => {
+    setSidebarOpen(true);
+    if (isNarrow) setReferenceDrawerOpen(false);
+  };
+  const openReferenceDrawer = useCallback(() => {
+    setReferenceDrawerOpen(true);
+    if (isNarrow) setSidebarOpen(false);
+  }, [isNarrow]);
+
+  const isPanelOverList = isNarrow && (sidebarOpen || referenceDrawerOpen);
+  const closePanels = useCallback(() => {
+    setSidebarOpen(false);
+    setReferenceDrawerOpen(false);
+  }, []);
+
+  useEffect(() => {
+    if (!isPanelOverList) return undefined;
+    const closeOnOutsidePress = (e) => {
+      const ownAreas = [panelsRef, sidebarToggleRef, referenceToggleRef];
+      if (ownAreas.some(({ current }) => current?.contains(e.target))) return;
+      if (e.target.closest("[role='dialog'], [role='alertdialog'], .toast")) return;
+      closePanels();
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePress, true);
+    return () => document.removeEventListener("pointerdown", closeOnOutsidePress, true);
+  }, [isPanelOverList, closePanels]);
 
   // Debounce word autocomplete dictionary rebuild so rapid typing stays instant.
   const [deferredTranslationsForWords, setDeferredTranslationsForWords] = useState(translations);
@@ -567,6 +588,10 @@ const EditorScreen = ({
     return translations.filter((t) => rowInScope(t.key, scope) && itemMatches(t, queryRe)).length;
   }, [translations, queryRe, queryError, filterUntranslated, filterUnconfirmed, effectiveFilterQa, scope, filtered]);
 
+  const shownCount = useMemo(() => filtered.filter((item) => !item.pinned).length, [filtered]);
+  // Only the pinned row is left in the list, which must not read as a match.
+  const isSearchEmpty = Boolean(queryRe) && shownCount === 0 && hiddenMatches === 0;
+
   const bulkConfirmCandidates = useMemo(
     () =>
       filtered.filter(
@@ -589,6 +614,78 @@ const EditorScreen = ({
     qaDetails && activeItem && qaDetails.key === activeItem.key && qaDetails.text === activeItem.translated
   );
 
+  // Used where the row may already be selected, so the row itself has nothing to react to.
+  const focusTranslationField = useCallback((key) => {
+    focusRequestRef.current = true;
+    requestAnimationFrame(() => {
+      const field = document.querySelector(`textarea[data-role="translation"][data-key="${CSS.escape(key)}"]`);
+      // A row scrolled out of the list takes the focus itself once it is rendered.
+      if (!field) return;
+      field.focus();
+      focusRequestRef.current = false;
+    });
+  }, []);
+
+  const showHistoryChange = useCallback(
+    ({ key, changes }, focusField) => {
+      const isActiveRowChanged = changes.some((change) => change.key === activeKey);
+      const target = isActiveRowChanged ? activeKey : (key ?? changes[0].key);
+      setSelectedKey(target);
+      if (focusField) {
+        if (isActiveRowChanged) listRef.current?.scrollToRow({ index: activeIndex, align: "smart" });
+        focusTranslationField(target);
+      } else {
+        focusRequestRef.current = false;
+      }
+    },
+    [activeKey, activeIndex, focusTranslationField]
+  );
+
+  // Both report whether there was anything to undo or redo. The shortcut asks for
+  // focus in the changed row; the toolbar buttons leave it where it is.
+  const undo = useCallback(
+    ({ focusField = false } = {}) => {
+      const batch = manualBatchRef.current;
+      if (historyRef.current.past.length === 0 && !(batch && netChanges(batch.changes))) return false;
+      flushManualBatch();
+      const { past, future } = historyRef.current;
+      const entry = past[past.length - 1];
+      const next = applyHistoryChanges(latestTranslationsRef.current, entry.changes, "before");
+      latestTranslationsRef.current = next;
+      setTranslations(next);
+      historyRef.current = { past: past.slice(0, -1), future: [entry, ...future] };
+      syncHistoryMeta();
+      showHistoryChange(entry, focusField);
+      return true;
+    },
+    [flushManualBatch, syncHistoryMeta, showHistoryChange]
+  );
+
+  const redo = useCallback(
+    ({ focusField = false } = {}) => {
+      // A pending manual edit has already cleared the redo list.
+      const { past, future } = historyRef.current;
+      if (future.length === 0) return false;
+      const [entry] = future;
+      const next = applyHistoryChanges(latestTranslationsRef.current, entry.changes, "after");
+      latestTranslationsRef.current = next;
+      setTranslations(next);
+      historyRef.current = { past: [...past, entry], future: future.slice(1) };
+      syncHistoryMeta();
+      showHistoryChange(entry, focusField);
+      return true;
+    },
+    [syncHistoryMeta, showHistoryChange]
+  );
+
+  // The browser's own undo is finer than the editor's, so it keeps the typing
+  // that is still pending. Programmatic changes flush the batch, so a pending
+  // one always comes from input events.
+  const isBrowserUndoActive = (field) => {
+    const batch = manualBatchRef.current;
+    return batch?.key === field.dataset.key && field.value !== batch.changes.get(batch.key).before.translated;
+  };
+
   // Persist progress to this session's slot, debounced so rapid typing does
   // not hammer localStorage. Merely opening a session saves nothing, so it
   // keeps its place in the recent list. Leaving the editor flushes a pending
@@ -599,11 +696,17 @@ const EditorScreen = ({
     if (translations === openedTranslationsRef.current) return;
     const save = () => {
       pendingSaveRef.current = null;
-      const ok = saveSession({ ...session, translations });
-      setSaveFailed(!ok);
-      if (!ok && !quotaWarnedRef.current) {
+      const { saved, dropped, outOfSpace } = saveSession({ ...session, translations });
+      setSaveFailed(!saved);
+      if (!saved && !quotaWarnedRef.current) {
         quotaWarnedRef.current = true;
         toast("Не вдалося зберегти сесію: вичерпано сховище браузера.", "warning");
+      }
+      if (dropped.length > 0) {
+        const reason = outOfSpace
+          ? "Бракує місця в браузері"
+          : `Зберігаються лише ${MAX_SESSIONS} останніх сесій`;
+        toast(`${reason}, тому видалено: ${dropped.map((name) => `«${name}»`).join(", ")}.`, "warning");
       }
     };
     pendingSaveRef.current = save;
@@ -611,6 +714,11 @@ const EditorScreen = ({
     return () => clearTimeout(id);
   }, [session, translations, toast]);
   useEffect(() => () => pendingSaveRef.current?.(), []);
+  // The home screen reads the sessions before this screen unmounts.
+  const handleHome = () => {
+    pendingSaveRef.current?.();
+    onHome();
+  };
 
   useEffect(() => {
     if (!aiState.running && !saveFailed) return undefined;
@@ -709,15 +817,14 @@ const EditorScreen = ({
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !inEditable) {
-        if (matchesKey(e, "KeyZ", "z", "я", 90) && !e.shiftKey) {
-          e.preventDefault();
-          handleUndo();
-          return;
-        }
-        if (matchesKey(e, "KeyY", "y", "н", 89) || (matchesKey(e, "KeyZ", "z", "я", 90) && e.shiftKey)) {
-          e.preventDefault();
-          handleRedo();
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (isTranslationField || !inEditable)) {
+        const isZ = matchesKey(e, "KeyZ", "z", "я", 90);
+        const isUndo = isZ && !e.shiftKey;
+        const isRedo = isZ ? e.shiftKey : matchesKey(e, "KeyY", "y", "н", 89);
+        if (isUndo || isRedo) {
+          if (isTranslationField && isBrowserUndoActive(active)) return;
+          const isDone = (isUndo ? undo : redo)({ focusField: true });
+          if (isDone) e.preventDefault();
           return;
         }
       }
@@ -760,7 +867,8 @@ const EditorScreen = ({
             updateTranslation(prev, targetItem.originalIndex, value, {
               syncIdenticalTranslations: settings.syncIdenticalTranslations,
               unconfirmOnEdit: settings.unconfirmOnEdit,
-            })
+            }),
+            targetItem.key
           );
         }
         requestAnimationFrame(() => {
@@ -796,7 +904,8 @@ const EditorScreen = ({
             updateTranslation(prev, item.originalIndex, fixed, {
               syncIdenticalTranslations: settings.syncIdenticalTranslations,
               unconfirmOnEdit: settings.unconfirmOnEdit,
-            })
+            }),
+            item.key
           );
         }
         return;
@@ -816,7 +925,8 @@ const EditorScreen = ({
           updateTranslation(prev, item.originalIndex, next, {
             syncIdenticalTranslations: settings.syncIdenticalTranslations,
             unconfirmOnEdit: settings.unconfirmOnEdit,
-          })
+          }),
+          item.key
         );
         requestAnimationFrame(() => {
           const el = document.querySelector(
@@ -840,7 +950,7 @@ const EditorScreen = ({
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "F" || e.code === "KeyF" || e.key === "f")) {
         e.preventDefault();
         if (!referenceDrawerOpen) {
-          setReferenceDrawerOpen(true);
+          openReferenceDrawer();
         } else if (!referenceInputRef.current || document.activeElement === referenceInputRef.current) {
           setReferenceDrawerOpen(false);
         } else {
@@ -858,7 +968,7 @@ const EditorScreen = ({
         e.preventDefault();
         const selected = getSelectedText(active);
         if (selected) setReferenceQuery(selected);
-        setReferenceDrawerOpen(true);
+        openReferenceDrawer();
         referenceInputRef.current?.focus();
         return;
       }
@@ -889,6 +999,15 @@ const EditorScreen = ({
 
       // Escape inside a dialog or the project reference drawer belongs to them.
       if (e.key === "Escape") {
+        if (isPanelOverList && panelsRef.current?.contains(active)) {
+          // The reference search field clears its query first.
+          if (active === referenceInputRef.current && referenceQuery) return;
+          e.preventDefault();
+          e.stopPropagation();
+          (sidebarOpen ? sidebarToggleRef : referenceToggleRef).current?.focus();
+          closePanels();
+          return;
+        }
         if (inDialog || inReferenceDrawer) return;
         if (queryRef.current) {
           e.preventDefault();
@@ -941,7 +1060,8 @@ const EditorScreen = ({
             confirmTranslation(prev, activeKey, {
               syncIdenticalTranslations: settings.syncIdenticalTranslations,
               toggle: false,
-            })
+            }),
+            activeKey
           );
         }
         move(1);
@@ -1002,8 +1122,8 @@ const EditorScreen = ({
   }, [
     move,
     jumpToAttention,
-    handleUndo,
-    handleRedo,
+    undo,
+    redo,
     applyDiscreteChange,
     modalOpen,
     settingsOpen,
@@ -1019,6 +1139,11 @@ const EditorScreen = ({
     settings.qaChecksEnabled,
     syntaxFor,
     referenceDrawerOpen,
+    openReferenceDrawer,
+    isPanelOverList,
+    sidebarOpen,
+    closePanels,
+    referenceQuery,
     activeItem,
     qaDetailsVisible,
     qaDetails,
@@ -1047,26 +1172,37 @@ const EditorScreen = ({
         syncIdenticalTranslations: settings.syncIdenticalTranslations,
         unconfirmOnEdit: settings.unconfirmOnEdit,
       });
-      const entry = diffRows(prev, next);
-      if (!entry) return;
+      const changes = diffRows(prev, next);
+      if (!changes) return;
       latestTranslationsRef.current = next;
       setTranslations(next);
 
       if (!manualBatchRef.current) {
         manualBatchRef.current = { key: target.key, changes: new Map() };
-        setHasPendingManualEdit(true);
+        // Redoing over a new edit would bring back text it was not based on.
+        historyRef.current = { ...historyRef.current, future: [] };
+        syncHistoryMeta();
       }
-      const changes = manualBatchRef.current.changes;
-      for (const c of entry) {
-        const existing = changes.get(c.key);
-        if (existing) {
-          existing.after = c.after;
-        } else {
-          changes.set(c.key, { key: c.key, before: c.before, after: c.after });
-        }
-      }
+      const batchChanges = manualBatchRef.current.changes;
+      mergeChanges(batchChanges, changes);
+      setHasPendingManualEdit(netChanges(batchChanges) !== null);
     },
-    [settings.unconfirmOnEdit, settings.syncIdenticalTranslations, flushManualBatch]
+    [settings.unconfirmOnEdit, settings.syncIdenticalTranslations, flushManualBatch, syncHistoryMeta]
+  );
+
+  // Inserted tokens, QA fixes, accepted hints: each is an undo step of its own.
+  const handleTranslationReplace = useCallback(
+    (index, newValue) => {
+      applyDiscreteChange(
+        (prev) =>
+          updateTranslation(prev, index, newValue, {
+            syncIdenticalTranslations: settings.syncIdenticalTranslations,
+            unconfirmOnEdit: settings.unconfirmOnEdit,
+          }),
+        latestTranslationsRef.current[index]?.key
+      );
+    },
+    [settings.unconfirmOnEdit, settings.syncIdenticalTranslations, applyDiscreteChange]
   );
 
   const handleSelect = useCallback(
@@ -1093,15 +1229,16 @@ const EditorScreen = ({
         confirmTranslation(prev, key, {
           syncIdenticalTranslations: settings.syncIdenticalTranslations,
           toggle: true,
-        })
+        }),
+        key
       );
     },
     [settings.syncIdenticalTranslations, applyDiscreteChange]
   );
 
   const handleToggleSync = useCallback(
-    (original) => {
-      applyDiscreteChange((prev) => toggleGroupSync(prev, original));
+    ({ key, original }) => {
+      applyDiscreteChange((prev) => toggleGroupSync(prev, original), key);
     },
     [applyDiscreteChange]
   );
@@ -1113,25 +1250,42 @@ const EditorScreen = ({
         setSettingsOpen(true);
         return;
       }
-      setSuggestingKey(item.key);
+      const { key, original, translated } = item;
+      const controller = new AbortController();
+      suggestControllersRef.current.add(controller);
+      setSuggestingKeys((prev) => new Set(prev).add(key));
       try {
-        const suggestion = await translateSingle(item.original, settings, { syntax: syntaxFor(item.key) });
-        if (suggestion) {
-          applyDiscreteChange((prev) =>
-            updateTranslation(prev, item.originalIndex, suggestion, {
-              syncIdenticalTranslations: settings.syncIdenticalTranslations,
-              unconfirmOnEdit: settings.unconfirmOnEdit,
-            })
-          );
-          toast("Переклад застосовано!", "success");
+        const suggestion = await translateSingle(original, settings, {
+          syntax: syntaxFor(key),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (!suggestion?.trim()) {
+          toast("Сервіс не повернув переклад.", "warning");
+          return;
         }
+        // The rows may have been edited or replaced while the request ran.
+        const index = latestTranslationsRef.current.findIndex((t) => t.key === key);
+        const row = latestTranslationsRef.current[index];
+        if (row?.original !== original || row.translated !== translated) {
+          toast("Рядок змінився, поки готувався переклад, тому його не застосовано.", "warning");
+          return;
+        }
+        handleTranslationReplace(index, suggestion);
+        toast("Переклад застосовано!", "success");
       } catch (err) {
+        if (controller.signal.aborted) return;
         toast(err.message || "Не вдалося отримати переклад.", "error");
       } finally {
-        setSuggestingKey(null);
+        suggestControllersRef.current.delete(controller);
+        setSuggestingKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
       }
     },
-    [settings, syntaxFor, toast, applyDiscreteChange]
+    [settings, syntaxFor, toast, handleTranslationReplace]
   );
 
   const handleNavigateFromDrawer = useCallback(
@@ -1144,9 +1298,10 @@ const EditorScreen = ({
       setFilterQa(false);
       setScope("all");
       setSelectedKey(key);
-      focusRequestRef.current = true;
+      if (isNarrow) closePanels();
+      focusTranslationField(key);
     },
-    [flushManualBatch]
+    [flushManualBatch, isNarrow, closePanels, focusTranslationField]
   );
 
   const replaceOptions = useMemo(
@@ -1294,7 +1449,7 @@ const EditorScreen = ({
           excludeKeys: bulkExcludedKeys,
         });
         return applyBulkEdit(prev, edits).next;
-      });
+      }, item.key);
       // Move the selection to the next row whose translation also matches.
       for (let ahead = 1; ahead < filtered.length; ahead++) {
         const j = (i + ahead) % filtered.length;
@@ -1318,10 +1473,6 @@ const EditorScreen = ({
     applyDiscreteChange,
     toast,
   ]);
-
-  const handleCopy = useCallback((text) => {
-    navigator.clipboard?.writeText(text);
-  }, []);
 
   const handleDefinition = useCallback(
     (item) => {
@@ -1370,7 +1521,7 @@ const EditorScreen = ({
     return { ...handleLoadLangFile(values), skippedPageCount };
   };
 
-  const handleApplyNewOriginal = useCallback(
+  const applyOriginal = useCallback(
     (newOriginal) => {
       const { next, removed, stats } = applyNewLangOriginal(latestTranslationsRef.current, newOriginal);
       const nextKeys = new Set(Object.keys(newOriginal));
@@ -1383,9 +1534,36 @@ const EditorScreen = ({
       // Earlier removals that came back in this original are back in the editor,
       // so they leave the reference panel.
       setRemovedRows((prev) => [...prev.filter((r) => !nextKeys.has(r.key)), ...removed]);
-      return stats;
+      toast(describeOriginalUpdate(stats), "success");
     },
-    [dismissBulkToast, clearHistory]
+    [dismissBulkToast, clearHistory, toast]
+  );
+
+  // Replacing the rows cannot be undone, so content that is probably not this
+  // project's original is refused or confirmed first.
+  const handleApplyNewOriginal = useCallback(
+    (newOriginal, noRowsMessage = NO_ROWS_IN_FILE) => {
+      if (!Object.values(newOriginal).some((text) => String(text).trim())) {
+        toast(noRowsMessage, "warning");
+        return;
+      }
+      const langRows = latestTranslationsRef.current.filter(({ key }) => !isBookKey(key));
+      if (langRows.length === 0 || langRows.some(({ key }) => Object.hasOwn(newOriginal, key))) {
+        applyOriginal(newOriginal);
+        return;
+      }
+      setConfirmDialog({
+        title: "Замінити оригінал?",
+        message: "Жоден ключ не збігається з проєктом. Усі поточні рядки буде замінено.",
+        confirmLabel: "Замінити",
+        tone: "error",
+        onConfirm: () => {
+          setConfirmDialog(null);
+          applyOriginal(newOriginal);
+        },
+      });
+    },
+    [applyOriginal, toast]
   );
 
   const handleApplyOriginalFile = useCallback(
@@ -1396,7 +1574,7 @@ const EditorScreen = ({
       }
       const currentKeys = new Set(latestTranslationsRef.current.map((t) => t.key));
       const chosen = pickOriginalLangFile(langFiles, session.name, currentKeys);
-      return handleApplyNewOriginal(chosen.content);
+      handleApplyNewOriginal(chosen.content);
     },
     [session.name, handleApplyNewOriginal]
   );
@@ -1481,18 +1659,11 @@ const EditorScreen = ({
               flushManualBatch();
               const prev = latestTranslationsRef.current;
               const next = applyAutoTranslations(prev, batchResult);
-              const entry = diffRows(prev, next);
-              if (entry) {
+              const changes = diffRows(prev, next);
+              if (changes) {
                 latestTranslationsRef.current = next;
                 setTranslations(next);
-                for (const c of entry) {
-                  const existing = runChanges.get(c.key);
-                  if (existing) {
-                    existing.after = c.after;
-                  } else {
-                    runChanges.set(c.key, { key: c.key, before: c.before, after: c.after });
-                  }
-                }
+                mergeChanges(runChanges, changes);
               }
               setAiState((s) => ({ ...s, done: Math.min(s.done + batch.length, s.total) }));
             },
@@ -1529,8 +1700,12 @@ const EditorScreen = ({
         toast(error.message || "Не вдалося виконати автопереклад.", "error");
       }
     } finally {
-      if (runChanges.size > 0) {
-        pushHistory([...runChanges.values()]);
+      // A row corrected during the run keeps the correction when the run is undone.
+      const latestText = new Map(latestTranslationsRef.current.map((t) => [t.key, t.translated]));
+      const kept = [...runChanges.values()].filter(({ key, after }) => latestText.get(key) === after.translated);
+      if (kept.length > 0) {
+        flushManualBatch();
+        pushHistory(kept);
       }
       abortRef.current = null;
       setAiState((s) => ({ ...s, running: false }));
@@ -1566,14 +1741,14 @@ const EditorScreen = ({
       wordAutocompleteKeyHandlerRef,
       syncIdenticalTranslations,
       duplicateCounts,
-      suggestingKey,
+      suggestingKeys,
       focusRequestRef,
       cursorPositionRef,
       handleTranslationChange,
+      handleTranslationReplace,
       handleSelect,
       handleConfirmToggle,
       handleToggleSync,
-      handleCopy,
       handleDefinition,
       handleSuggest,
       setExpandedRowHeight,
@@ -1592,12 +1767,12 @@ const EditorScreen = ({
       wordAutocompleteWords,
       syncIdenticalTranslations,
       duplicateCounts,
-      suggestingKey,
+      suggestingKeys,
       handleTranslationChange,
+      handleTranslationReplace,
       handleSelect,
       handleConfirmToggle,
       handleToggleSync,
-      handleCopy,
       handleDefinition,
       handleSuggest,
       layoutKey,
@@ -1619,10 +1794,10 @@ const EditorScreen = ({
       className={`flex h-screen w-full animate-fade-in flex-col overflow-hidden bg-base-100 text-base-content ${rewardClasses}`}
     >
       <div className="flex shrink-0 flex-col gap-2 px-4 pb-2 pt-3">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
           <button
             type="button"
-            onClick={onHome}
+            onClick={handleHome}
             title="На головну"
             aria-label="На головну"
             className={`${HEADER_ICON_BTN} h-9 w-9`}
@@ -1636,9 +1811,9 @@ const EditorScreen = ({
             <div className="rw-title shrink-0 text-xl font-semibold tracking-tight">Мовник</div>
             {session?.name && (
               <>
-                <span aria-hidden="true" className="text-base-content/25">/</span>
+                <span aria-hidden="true" className="hidden text-base-content/25 sm:inline">/</span>
                 <span
-                  className="max-w-[240px] truncate text-sm font-medium text-base-content/65"
+                  className="hidden max-w-[240px] truncate text-sm font-medium text-base-content/65 sm:inline"
                   title={session.name}
                 >
                   {session.name}
@@ -1649,7 +1824,7 @@ const EditorScreen = ({
 
           <div className="flex-1" />
 
-          <div className="flex shrink-0 items-center gap-4">
+          <div className="hidden shrink-0 items-center gap-4 sm:flex">
             <div className="flex min-w-0 items-center gap-2">
               <WalkingCat progress={progress} confirmedCount={confirmedCount} total={total} />
               <span className={PROGRESS_COUNTER}>
@@ -1673,7 +1848,7 @@ const EditorScreen = ({
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
-              onClick={handleUndo}
+              onClick={() => undo()}
               disabled={!canUndo}
               title="Скасувати дію (Ctrl+Z)"
               aria-label="Скасувати дію"
@@ -1686,7 +1861,7 @@ const EditorScreen = ({
             </button>
             <button
               type="button"
-              onClick={handleRedo}
+              onClick={() => redo()}
               disabled={!canRedo}
               title="Повторити дію (Ctrl+Y / Ctrl+Shift+Z)"
               aria-label="Повторити дію"
@@ -1701,7 +1876,8 @@ const EditorScreen = ({
 
           <button
             type="button"
-            onClick={() => setReferenceDrawerOpen((v) => !v)}
+            ref={referenceToggleRef}
+            onClick={() => (referenceDrawerOpen ? setReferenceDrawerOpen(false) : openReferenceDrawer())}
             title="Довідник проєкту / Швидкий пошук (Ctrl+Shift+F)"
             aria-pressed={referenceDrawerOpen}
             className={`btn btn-sm gap-1.5 px-2.5 text-xs ${referenceDrawerOpen ? "btn-primary" : "btn-neutral"}`}
@@ -1761,7 +1937,8 @@ const EditorScreen = ({
 
           <button
             type="button"
-            onClick={() => setSidebarOpen((v) => !v)}
+            ref={sidebarToggleRef}
+            onClick={() => (sidebarOpen ? setSidebarOpen(false) : openSidebar())}
             title={sidebarOpen ? "Сховати панель дій" : "Показати панель дій"}
             aria-label={sidebarOpen ? "Сховати панель дій" : "Показати панель дій"}
             aria-pressed={sidebarOpen}
@@ -1774,268 +1951,269 @@ const EditorScreen = ({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="max-w-full shrink-0 basis-[560px]">
-            <div className="flex min-w-[260px] items-center rounded-lg focus-within:ring-2 focus-within:ring-accent/60">
-              <div className="relative flex min-w-0 flex-1 items-center">
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  className="pointer-events-none absolute left-3 text-gray-500"
-                  aria-hidden="true"
-                >
-                  <circle cx="10" cy="10" r="7" />
-                  <line x1="21" y1="21" x2="15.5" y2="15.5" />
-                </svg>
-                <input
-                  id="translation-search"
-                  type="text"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Пошук за ключем, оригіналом або перекладом…"
-                  aria-label="Пошук перекладів"
-                  aria-invalid={Boolean(queryError)}
-                  aria-describedby={queryError ? "translation-search-error" : undefined}
-                  className={`${TEXT_INPUT} pl-8 ${query ? "pr-8" : "pr-3"} ${queryError ? "border-error" : "border-base-content/15"}`}
-                />
-                {query && (
-                  <button
-                    type="button"
-                    onClick={() => setQuery("")}
-                    aria-label="Очистити пошук"
-                    title="Очистити пошук (Esc)"
-                    className="absolute right-2 flex h-5 w-5 items-center justify-center rounded text-gray-400 transition-colors hover:bg-base-300 hover:text-base-content"
+        {/* Narrow screens stack the filters above the search, so the replace row
+            that opens under the search field never moves them. */}
+        <div className="flex flex-col-reverse gap-2 xl:flex-row xl:items-start xl:gap-3">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-2">
+            <div className="min-w-0 max-w-[560px] flex-1 basis-[420px]">
+              <div className="flex items-center rounded-lg focus-within:ring-2 focus-within:ring-accent/60">
+                <div className="relative flex min-w-0 flex-1 items-center">
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    className="pointer-events-none absolute left-3 text-gray-500"
+                    aria-hidden="true"
                   >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-                      <path d="M6 6l12 12M18 6L6 18" />
-                    </svg>
-                  </button>
-                )}
-              </div>
-              <button
-                type="button"
-                className={`mono ${toggleBtnClass(caseSensitive)}`}
-                onClick={() => setCaseSensitive((v) => !v)}
-                title="Враховувати регістр"
-                aria-label="Враховувати регістр"
-                aria-pressed={caseSensitive}
-              >
-                Aa
-              </button>
-              <button
-                type="button"
-                className={`mono ${toggleBtnClass(wholeWord)}`}
-                onClick={() => setWholeWord((v) => !v)}
-                title="Цілі слова"
-                aria-label="Цілі слова"
-                aria-pressed={wholeWord}
-              >
-                \b
-              </button>
-              <button
-                type="button"
-                className={`mono ${toggleBtnClass(regexMode)}`}
-                onClick={() => setRegexMode((v) => !v)}
-                title="Пошук за регулярним виразом"
-                aria-label="Пошук за регулярним виразом"
-                aria-pressed={regexMode}
-              >
-                .*
-              </button>
-              <button
-                type="button"
-                className={toggleBtnClass(replaceMode, true)}
-                onClick={() => setReplaceMode((v) => !v)}
-                title="Режим заміни"
-                aria-pressed={replaceMode}
-              >
-                Заміна
-              </button>
-            </div>
-          </div>
-
-          {replaceMode && (
-            <div className="ml-2 flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                className="btn btn-sm btn-neutral h-9 px-3 text-xs"
-                onClick={handleReplaceOne}
-                disabled={!queryRe}
-              >
-                Замінити
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-neutral h-9 px-3 text-xs"
-                onClick={handleReplaceAll}
-                disabled={!queryRe}
-              >
-                Замінити все
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-neutral h-9 px-3 text-xs"
-                onClick={handleFillFromOriginal}
-                disabled={!queryRe}
-                title="Застосувати заміну до оригіналу й записати результат у порожні переклади"
-              >
-                З оригіналу ({originalFills.size})
-              </button>
-            </div>
-          )}
-
-          {query && activeKey && (
-            <button
-              type="button"
-              onClick={() => {
-                setQuery("");
-                focusRequestRef.current = true;
-              }}
-              className="btn btn-xs btn-outline btn-warning ml-1 shrink-0 gap-1"
-              title="Очистити пошук та повернутися до робочого рядка"
-            >
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M12 17v5" />
-                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
-              </svg>
-              До рядка ({activeKey.length > 20 ? activeKey.slice(0, 20) + "…" : activeKey})
-            </button>
-          )}
-
-          <div className="flex-1" />
-
-          <span className="whitespace-nowrap text-xs text-gray-500">Показано: {filtered.length}</span>
-
-          {books.length > 0 && (
-            <div role="group" aria-label="Область" className="flex shrink-0 items-center gap-1.5">
-              {scopeChips.map(({ id, label }) => (
+                    <circle cx="10" cy="10" r="7" />
+                    <line x1="21" y1="21" x2="15.5" y2="15.5" />
+                  </svg>
+                  <input
+                    id="translation-search"
+                    type="text"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="Пошук за ключем, оригіналом або перекладом…"
+                    aria-label="Пошук перекладів"
+                    aria-invalid={Boolean(queryError)}
+                    aria-describedby={queryError ? "translation-search-error" : undefined}
+                    className={`${TEXT_INPUT} pl-8 ${query ? "pr-8" : "pr-3"} ${queryError ? "border-error" : "border-base-content/15"}`}
+                  />
+                  {query && (
+                    <button
+                      type="button"
+                      onClick={() => setQuery("")}
+                      aria-label="Очистити пошук"
+                      title="Очистити пошук (Esc)"
+                      className="absolute right-2 flex h-5 w-5 items-center justify-center rounded text-gray-400 transition-colors hover:bg-base-300 hover:text-base-content"
+                    >
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                        <path d="M6 6l12 12M18 6L6 18" />
+                      </svg>
+                    </button>
+                  )}
+                </div>
                 <button
-                  key={id}
                   type="button"
-                  onClick={() => setScope(id)}
-                  aria-pressed={scope === id}
-                  className={chipClass(scope === id, SKY_CHIP)}
+                  className={`mono ${toggleBtnClass(caseSensitive)}`}
+                  onClick={() => setCaseSensitive((v) => !v)}
+                  title="Враховувати регістр"
+                  aria-label="Враховувати регістр"
+                  aria-pressed={caseSensitive}
                 >
-                  {label}
+                  Aa
                 </button>
-              ))}
+                <button
+                  type="button"
+                  className={`mono ${toggleBtnClass(wholeWord)}`}
+                  onClick={() => setWholeWord((v) => !v)}
+                  title="Цілі слова"
+                  aria-label="Цілі слова"
+                  aria-pressed={wholeWord}
+                >
+                  \b
+                </button>
+                <button
+                  type="button"
+                  className={`mono ${toggleBtnClass(regexMode)}`}
+                  onClick={() => setRegexMode((v) => !v)}
+                  title="Пошук за регулярним виразом"
+                  aria-label="Пошук за регулярним виразом"
+                  aria-pressed={regexMode}
+                >
+                  .*
+                </button>
+                <button
+                  type="button"
+                  className={toggleBtnClass(replaceMode, true)}
+                  onClick={() => setReplaceMode((v) => !v)}
+                  title="Режим заміни"
+                  aria-pressed={replaceMode}
+                >
+                  Заміна
+                </button>
+              </div>
             </div>
-          )}
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setFilterUntranslated((v) => !v)}
-              title="Показати лише неперекладені"
-              aria-pressed={filterUntranslated}
-              className={chipClass(filterUntranslated, ACCENT_CHIP)}
-            >
-              <span className={`${CHIP_DOT} ${ACCENT_CHIP.dot}`} />
-              Неперекладені {untranslatedCount}
-            </button>
-            <button
-              type="button"
-              onClick={() => setFilterUnconfirmed((v) => !v)}
-              title="Показати лише незатверджені"
-              aria-pressed={filterUnconfirmed}
-              className={chipClass(filterUnconfirmed, AMBER_CHIP)}
-            >
-              <span className={`${CHIP_DOT} ${AMBER_CHIP.dot}`} />
-              Незатверджені {unconfirmedCount}
-            </button>
-            {qaEnabled && (
+            {query && activeKey && (
               <button
                 type="button"
-                onClick={() => setFilterQa((v) => !v)}
-                title="Показати лише рядки з попередженнями QA"
-                aria-pressed={filterQa}
-                className={chipClass(filterQa, QA_CHIP)}
+                onClick={() => {
+                  setQuery("");
+                  focusRequestRef.current = true;
+                }}
+                className="btn btn-xs btn-outline btn-warning order-1 ml-1 shrink-0 gap-1 sm:order-none"
+                title="Очистити пошук та повернутися до робочого рядка"
               >
-                <span className={`${CHIP_DOT} ${QA_CHIP.dot}`} />
-                QA {qaCount}
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 17v5" />
+                  <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z" />
+                </svg>
+                До рядка ({activeKey.length > 20 ? activeKey.slice(0, 20) + "…" : activeKey})
               </button>
             )}
-            <div className="flex shrink-0 items-center gap-0.5 pl-1" role="group" aria-label="Навігація рядками уваги">
+
+            {replaceMode && (
+              <div className="flex w-full flex-wrap items-center gap-1.5">
+                <div className="flex min-w-[240px] max-w-[560px] flex-1 basis-full items-center sm:basis-0">
+                  <input
+                    type="text"
+                    value={replaceValue}
+                    onChange={(e) => setReplaceValue(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                          handleReplaceAll();
+                        } else {
+                          handleReplaceOne();
+                        }
+                      }
+                    }}
+                    placeholder="Замінити на…"
+                    aria-label="Текст заміни"
+                    className={`${TEXT_INPUT} border-base-content/15 px-3`}
+                  />
+                  <button
+                    type="button"
+                    className={`mono ${toggleBtnClass(preserveCase)}`}
+                    onClick={() => setPreserveCase((v) => !v)}
+                    title="Зберігати регістр при заміні"
+                    aria-label="Зберігати регістр при заміні"
+                    aria-pressed={preserveCase}
+                  >
+                    AB
+                  </button>
+                  <button
+                    type="button"
+                    className={`whitespace-nowrap ${toggleBtnClass(showFillPreview, true)}`}
+                    onClick={() => setShowFillPreview((v) => !v)}
+                    title="Показувати в порожніх рядках, чим їх заповнить «З оригіналу»"
+                    aria-pressed={showFillPreview}
+                  >
+                    Заповнення
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-neutral h-9 px-3 text-xs"
+                  onClick={handleReplaceOne}
+                  disabled={!queryRe}
+                >
+                  Замінити
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-neutral h-9 px-3 text-xs"
+                  onClick={handleReplaceAll}
+                  disabled={!queryRe}
+                >
+                  Замінити все
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-neutral h-9 px-3 text-xs"
+                  onClick={handleFillFromOriginal}
+                  disabled={!queryRe}
+                  title="Застосувати заміну до оригіналу й записати результат у порожні переклади"
+                >
+                  З оригіналу ({originalFills.size})
+                </button>
+              </div>
+            )}
+
+            {queryError && (
+              <p id="translation-search-error" role="alert" className="w-full text-xs text-error">
+                Некоректний регулярний вираз: {queryError}
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 xl:min-h-9 xl:max-w-[55%] xl:justify-end">
+            <span className="whitespace-nowrap text-xs text-gray-500">Показано: {shownCount}</span>
+
+            {books.length > 0 && (
+              <div role="group" aria-label="Область" className="flex flex-wrap items-center gap-1.5">
+                {scopeChips.map(({ id, label }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setScope(id)}
+                    aria-pressed={scope === id}
+                    className={chipClass(scope === id, SKY_CHIP)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => jumpToAttention(-1)}
-                disabled={!hasAttentionRows}
-                title="Попередній рядок уваги (Shift+F8)"
-                aria-label="Попередній рядок уваги"
-                className={`${HEADER_ICON_BTN} h-7 w-7 disabled:cursor-not-allowed disabled:opacity-40`}
+                onClick={() => setFilterUntranslated((v) => !v)}
+                title="Показати лише неперекладені"
+                aria-pressed={filterUntranslated}
+                className={chipClass(filterUntranslated, ACCENT_CHIP)}
               >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <polyline points="18 15 12 9 6 15" />
-                </svg>
+                <span className={`${CHIP_DOT} ${ACCENT_CHIP.dot}`} />
+                Неперекладені {untranslatedCount}
               </button>
               <button
                 type="button"
-                onClick={() => jumpToAttention(1)}
-                disabled={!hasAttentionRows}
-                title="Наступний рядок уваги (F8)"
-                aria-label="Наступний рядок уваги"
-                className={`${HEADER_ICON_BTN} h-7 w-7 disabled:cursor-not-allowed disabled:opacity-40`}
+                onClick={() => setFilterUnconfirmed((v) => !v)}
+                title="Показати лише незатверджені"
+                aria-pressed={filterUnconfirmed}
+                className={chipClass(filterUnconfirmed, AMBER_CHIP)}
               >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
+                <span className={`${CHIP_DOT} ${AMBER_CHIP.dot}`} />
+                Незатверджені {unconfirmedCount}
               </button>
+              {qaEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setFilterQa((v) => !v)}
+                  title="Показати лише рядки з попередженнями QA"
+                  aria-pressed={filterQa}
+                  className={chipClass(filterQa, QA_CHIP)}
+                >
+                  <span className={`${CHIP_DOT} ${QA_CHIP.dot}`} />
+                  QA {qaCount}
+                </button>
+              )}
+              <div className="flex shrink-0 items-center gap-0.5 pl-1" role="group" aria-label="Навігація рядками уваги">
+                <button
+                  type="button"
+                  onClick={() => jumpToAttention(-1)}
+                  disabled={!hasAttentionRows}
+                  title="Попередній рядок уваги (Shift+F8)"
+                  aria-label="Попередній рядок уваги"
+                  className={`${HEADER_ICON_BTN} h-7 w-7 disabled:cursor-not-allowed disabled:opacity-40`}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <polyline points="18 15 12 9 6 15" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => jumpToAttention(1)}
+                  disabled={!hasAttentionRows}
+                  title="Наступний рядок уваги (F8)"
+                  aria-label="Наступний рядок уваги"
+                  className={`${HEADER_ICON_BTN} h-7 w-7 disabled:cursor-not-allowed disabled:opacity-40`}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <polyline points="6 9 12 15 18 9" />
+                  </svg>
+                </button>
+              </div>
             </div>
           </div>
         </div>
-
-        {queryError && (
-          <p id="translation-search-error" role="alert" className="text-xs text-error">
-            Некоректний регулярний вираз: {queryError}
-          </p>
-        )}
-
-        {replaceMode && (
-          <div className="flex max-w-[560px] items-center">
-            <input
-              type="text"
-              value={replaceValue}
-              onChange={(e) => setReplaceValue(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  if (e.ctrlKey || e.metaKey || e.shiftKey) {
-                    handleReplaceAll();
-                  } else {
-                    handleReplaceOne();
-                  }
-                }
-              }}
-              placeholder="Замінити на…"
-              aria-label="Текст заміни"
-              className={`${TEXT_INPUT} border-base-content/15 px-3`}
-            />
-            <button
-              type="button"
-              className={`mono ${toggleBtnClass(preserveCase)}`}
-              onClick={() => setPreserveCase((v) => !v)}
-              title="Зберігати регістр при заміні"
-              aria-label="Зберігати регістр при заміні"
-              aria-pressed={preserveCase}
-            >
-              AB
-            </button>
-            <button
-              type="button"
-              className={`whitespace-nowrap ${toggleBtnClass(showFillPreview, true)}`}
-              onClick={() => setShowFillPreview((v) => !v)}
-              title="Показувати в порожніх рядках, чим їх заповнить «З оригіналу»"
-              aria-pressed={showFillPreview}
-            >
-              Заповнення
-            </button>
-          </div>
-        )}
 
         <div className="h-px bg-base-content/15" />
       </div>
@@ -2068,6 +2246,32 @@ const EditorScreen = ({
                   }}
                 >
                   Зняти фільтри й показати
+                </button>
+              </div>
+            )}
+
+            {isSearchEmpty && filtered.length > 0 && (
+              <div
+                role="status"
+                // The list is wider than a phone screen; the banner must fit without scrolling it.
+                className="mx-4 mb-2 flex max-w-[calc(100vw-2rem)] flex-wrap items-center gap-x-3 gap-y-2 self-start rounded-lg border border-base-content/20 bg-base-200 px-4 py-2 text-sm"
+              >
+                <span className="flex min-w-0 flex-wrap items-baseline gap-x-1">
+                  <span>За запитом</span>
+                  <span className="inline-flex min-w-0 max-w-[240px]" title={query}>
+                    «<span className="truncate font-semibold">{query}</span>»
+                  </span>
+                  <span>нічого не знайдено{scope === "all" ? "" : " в обраній області"}. Нижче — поточний рядок.</span>
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary shrink-0"
+                  onClick={() => {
+                    setQuery("");
+                    focusTranslationField(activeKey);
+                  }}
+                >
+                  Очистити пошук
                 </button>
               </div>
             )}
@@ -2116,42 +2320,50 @@ const EditorScreen = ({
           </div>
         </div>
 
-        <ProjectReferenceDrawer
-          isOpen={referenceDrawerOpen}
-          onClose={() => setReferenceDrawerOpen(false)}
-          translations={referenceEntries}
-          onNavigateToRow={handleNavigateFromDrawer}
-          activeKey={activeKey}
-          referenceInputRef={referenceInputRef}
-          query={referenceQuery}
-          onQueryChange={setReferenceQuery}
-        />
+        <div
+          ref={panelsRef}
+          className={`flex h-full shrink-0 ${isNarrow ? "absolute inset-y-0 right-0 z-20 max-w-full" : ""}`}
+        >
+          <ProjectReferenceDrawer
+            isOverlay={isNarrow}
+            isOpen={referenceDrawerOpen}
+            onClose={() => setReferenceDrawerOpen(false)}
+            translations={referenceEntries}
+            onNavigateToRow={handleNavigateFromDrawer}
+            activeKey={activeKey}
+            referenceInputRef={referenceInputRef}
+            query={referenceQuery}
+            onQueryChange={setReferenceQuery}
+          />
 
-        <Sidebar
-          open={sidebarOpen}
-          confirmedCount={confirmedCount}
-          total={total}
-          onExportJson={() => onExportJson(translations)}
-          onExportResourcePack={() => onExportResourcePack(translations)}
-          onExportClipboard={() => onExportClipboard(translations)}
-          onLoadLang={handleLoadLangFile}
-          onLoadArchive={handleLoadArchive}
-          onApplyNewOriginal={handleApplyNewOriginal}
-          onApplyOriginalFile={handleApplyOriginalFile}
-          unconfirmedFilteredCount={bulkConfirmCandidates.length}
-          onBulkConfirm={handleRequestBulkConfirm}
-          skipApproved={settings.skipApprovedImport !== false}
-          onSkipApprovedChange={handleSkipApprovedChange}
-          skipIdentical={settings.skipIdenticalImport}
-          onSkipIdenticalChange={handleSkipIdenticalChange}
-          confirmImport={settings.confirmImport}
-          onConfirmImportChange={handleConfirmImportChange}
-          settings={settings}
-          onOpenSettings={() => setSettingsOpen(true)}
-          onAutoTranslate={handleAutoTranslate}
-          onCancelAutoTranslate={handleCancelAutoTranslate}
-          aiState={aiState}
-        />
+          <Sidebar
+            open={sidebarOpen}
+            isOverlay={isNarrow}
+            canDropFile={!(aiState.running || modalOpen || settingsOpen || confirmDialog || celebratingLevel)}
+            confirmedCount={confirmedCount}
+            total={total}
+            onExportJson={() => onExportJson(translations)}
+            onExportResourcePack={() => onExportResourcePack(translations)}
+            onExportClipboard={() => onExportClipboard(translations)}
+            onLoadLang={handleLoadLangFile}
+            onLoadArchive={handleLoadArchive}
+            onApplyNewOriginal={handleApplyNewOriginal}
+            onApplyOriginalFile={handleApplyOriginalFile}
+            unconfirmedFilteredCount={bulkConfirmCandidates.length}
+            onBulkConfirm={handleRequestBulkConfirm}
+            skipApproved={settings.skipApprovedImport !== false}
+            onSkipApprovedChange={handleSkipApprovedChange}
+            skipIdentical={settings.skipIdenticalImport}
+            onSkipIdenticalChange={handleSkipIdenticalChange}
+            confirmImport={settings.confirmImport}
+            onConfirmImportChange={handleConfirmImportChange}
+            settings={settings}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onAutoTranslate={handleAutoTranslate}
+            onCancelAutoTranslate={handleCancelAutoTranslate}
+            aiState={aiState}
+          />
+        </div>
       </div>
 
       {settingsOpen && (
@@ -2168,6 +2380,7 @@ const EditorScreen = ({
           title={confirmDialog.title}
           message={confirmDialog.message}
           confirmLabel={confirmDialog.confirmLabel}
+          tone={confirmDialog.tone}
           onConfirm={confirmDialog.onConfirm}
           onCancel={() => setConfirmDialog(null)}
         />
@@ -2204,14 +2417,14 @@ const Row = ({
   wordAutocompleteKeyHandlerRef,
   syncIdenticalTranslations,
   duplicateCounts,
-  suggestingKey,
+  suggestingKeys,
   focusRequestRef,
   cursorPositionRef,
   handleTranslationChange,
+  handleTranslationReplace,
   handleSelect,
   handleConfirmToggle,
   handleToggleSync,
-  handleCopy,
   handleDefinition,
   handleSuggest,
   setExpandedRowHeight,
@@ -2239,14 +2452,14 @@ const Row = ({
       wordAutocompleteKeyHandlerRef={wordAutocompleteKeyHandlerRef}
       duplicateCount={duplicateCounts?.get(item.original) || 1}
       isSynced={isGroupSynced(item, syncIdenticalTranslations)}
-      isSuggesting={suggestingKey === item.key}
+      isSuggesting={suggestingKeys.has(item.key)}
       focusRequestRef={focusRequestRef}
       cursorPositionRef={cursorPositionRef}
       onSelect={handleSelect}
       onTranslate={handleTranslationChange}
+      onReplace={handleTranslationReplace}
       onConfirmToggle={handleConfirmToggle}
       onToggleSync={handleToggleSync}
-      onCopy={handleCopy}
       onDefinition={handleDefinition}
       onSuggest={handleSuggest}
     />

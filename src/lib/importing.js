@@ -4,32 +4,33 @@
 // "done" nor hidden by the untranslated-only filter.
 // With skipApproved on, already approved (confirmed) rows are kept as-is.
 
+export const NO_ROWS_IN_FILE = "У файлі немає рядків для перекладу.";
+export const NO_ROWS_IN_CLIPBOARD = "У буфері обміну немає рядків для перекладу.";
+
+// Ignores nested objects, arrays, and null so they never coerce to "[object Object]" or "null".
+export const parseLangJson = (text) => {
+  const parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("JSON повинен бути об'єктом");
+  }
+  return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value !== "object"));
+};
+
 export const parseLangContent = (text) => {
   if (!text || typeof text !== "string") {
     throw new Error("Вміст порожній");
   }
   const cleanText = text.replace(/^\uFEFF/, "");
-  const trimmed = cleanText.trim();
-  if (trimmed.startsWith("{")) {
-    const parsed = JSON.parse(cleanText);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new Error("JSON повинен бути об'єктом");
-    }
-    const result = {};
-    for (const [key, value] of Object.entries(parsed)) {
-      // Ignore nested objects, arrays, and null so they never coerce to "[object Object]" or "null".
-      if (typeof value === "object") continue;
-      result[key] = value;
-    }
-    return result;
-  }
+  if (cleanText.trimStart().startsWith("{")) return parseLangJson(cleanText);
 
   const lines = cleanText.split(/\r?\n/);
   const result = {};
+  let hasContent = false;
   let found = false;
   for (const line of lines) {
     const trimmedLine = line.trim();
     if (!trimmedLine || trimmedLine.startsWith("#")) continue;
+    hasContent = true;
     const eqIdx = line.indexOf("=");
     if (eqIdx !== -1) {
       const rawKey = line.slice(0, eqIdx);
@@ -45,7 +46,7 @@ export const parseLangContent = (text) => {
       }
     }
   }
-  if (found) return result;
+  if (found || !hasContent) return result;
   throw new Error("Некоректний формат файлу. Очікується JSON або .lang");
 };
 

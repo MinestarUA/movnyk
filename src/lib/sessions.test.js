@@ -19,14 +19,15 @@ const legacyPayload = (savedAt = 42) => JSON.stringify({ template: { a: "Apple" 
 
 describe("sessions", () => {
   it("round-trips a saved session with a timestamp", () => {
-    expect(saveSession(session("one", "en_us.json"))).toBe(true);
+    expect(saveSession(session("one", "en_us.json"))).toEqual({ saved: true, dropped: [], outOfSpace: false });
     const [saved] = loadSessions();
     expect(saved).toMatchObject(session("one", "en_us.json"));
     expect(typeof saved.savedAt).toBe("number");
   });
 
   it("lists the most recently saved first and drops the oldest past five", () => {
-    ["a", "b", "c", "d", "e", "f"].forEach((id) => saveSession(session(id)));
+    ["a", "b", "c", "d", "e"].forEach((id) => saveSession(session(id)));
+    expect(saveSession(session("f"))).toEqual({ saved: true, dropped: ["a"], outOfSpace: false });
     expect(ids()).toEqual(["f", "e", "d", "c", "b"]);
   });
 
@@ -95,14 +96,14 @@ describe("sessions", () => {
     it("evicts the oldest other sessions until the current one fits", () => {
       ["a", "b", "c", "d"].forEach((id) => saveSession(session(id)));
       limitSessions(2);
-      expect(saveSession(session("e"))).toBe(true);
+      expect(saveSession(session("e"))).toEqual({ saved: true, dropped: ["c", "b", "a"], outOfSpace: true });
       expect(ids()).toEqual(["e", "d"]);
     });
 
     it("returns false and keeps the stored sessions when the current one alone does not fit", () => {
       ["a", "b"].forEach((id) => saveSession(session(id)));
       limitSessions(0);
-      expect(saveSession(session("c"))).toBe(false);
+      expect(saveSession(session("c"))).toEqual({ saved: false, dropped: [], outOfSpace: false });
       expect(ids()).toEqual(["b", "a"]);
     });
   });

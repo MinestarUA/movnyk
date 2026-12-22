@@ -9,7 +9,7 @@ const STORAGE_KEY = "movnyk.sessions";
 const LEGACY_STORAGE_KEY = "movnyk.autosave";
 const LEGACY_SESSION_ID = "legacy";
 const LEGACY_SESSION_NAME = "Попередня сесія";
-const MAX_SESSIONS = 5;
+export const MAX_SESSIONS = 5;
 // Lang files of unrelated mods share names (nearly every one is en_us.json),
 // so a name match alone must not resume another project's progress.
 const MIN_KEY_OVERLAP = 0.5;
@@ -178,6 +178,8 @@ export const findResumableSession = (sessions, name, content) => {
 
 // When the browser's quota is exhausted, older sessions make room for the one
 // being edited; the write only fails if that session alone does not fit.
+// `dropped` names the sessions this write erased, `outOfSpace` tells whether any
+// of them went because of the quota rather than the MAX_SESSIONS limit.
 export const saveSession = ({ id, name, translations, pack, books }) => {
   const saved = {
     id,
@@ -188,12 +190,15 @@ export const saveSession = ({ id, name, translations, pack, books }) => {
     ...(books?.length > 0 && { books }),
   };
   const others = readSessions().filter((session) => session.id !== id);
-  let sessions = [saved, ...others].slice(0, MAX_SESSIONS);
+  const candidates = [saved, ...others];
+  let sessions = candidates.slice(0, MAX_SESSIONS);
+  let outOfSpace = false;
   while (!writeSessions(sessions)) {
-    if (sessions.length === 1) return false;
+    if (sessions.length === 1) return { saved: false, dropped: [], outOfSpace: false };
     sessions = sessions.slice(0, -1);
+    outOfSpace = true;
   }
-  return true;
+  return { saved: true, dropped: candidates.slice(sessions.length).map((session) => session.name), outOfSpace };
 };
 
 export const deleteSession = (id) => {

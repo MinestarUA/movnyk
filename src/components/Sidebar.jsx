@@ -1,8 +1,9 @@
 import { useRef } from "react";
 import { useToast } from "./Toast";
 import { hasApiKey } from "../lib/settings";
-import { parseLangContent } from "../lib/importing";
-import { describeOriginalUpdate } from "../lib/originalUpdate";
+import { NO_ROWS_IN_CLIPBOARD, parseLangContent } from "../lib/importing";
+import FileDropOverlay from "./FileDropOverlay";
+import useFileDrop from "./useFileDrop";
 
 const DIVIDER = "h-px shrink-0 bg-base-content/15";
 const SECTION_LABEL = "text-[10px] font-semibold uppercase tracking-widest text-gray-500";
@@ -15,6 +16,8 @@ const EXPORT_BTN =
 
 const Sidebar = ({
   open = true,
+  isOverlay = false,
+  canDropFile,
   confirmedCount,
   total,
   onExportJson,
@@ -56,12 +59,9 @@ const Sidebar = ({
     if (!file) return;
     try {
       if (/\.(jar)$/i.test(file.name)) {
-        const stats = await onApplyOriginalFile(file);
-        if (stats) toast(describeOriginalUpdate(stats), "success");
+        await onApplyOriginalFile(file);
       } else {
-        const text = await file.text();
-        const newOriginal = parseLangContent(text);
-        toast(describeOriginalUpdate(onApplyNewOriginal(newOriginal)), "success");
+        onApplyNewOriginal(parseLangContent(await file.text()));
       }
     } catch (error) {
       console.error("Error updating original from file:", error);
@@ -100,11 +100,10 @@ const Sidebar = ({
     );
   };
 
-  const handleFileChange = (e) => {
-    const file = e.target.files[0];
-    if (file && /\.(zip|jar)$/i.test(file.name)) {
+  const importTranslationFile = (file) => {
+    if (/\.(zip|jar)$/i.test(file.name)) {
       handleArchive(file);
-    } else if (file) {
+    } else {
       const reader = new FileReader();
       reader.onload = (event) => {
         try {
@@ -117,6 +116,13 @@ const Sidebar = ({
       reader.onerror = () => toast("Не вдалося прочитати файл.", "error");
       reader.readAsText(file);
     }
+  };
+
+  const isDraggingFile = useFileDrop(importTranslationFile, canDropFile);
+
+  const handleFileChange = (e) => {
+    const [file] = e.target.files;
+    if (file) importTranslationFile(file);
     // Reset file input to allow loading the same file again
     e.target.value = null;
   };
@@ -168,8 +174,7 @@ const Sidebar = ({
       return;
     }
     try {
-      const newOriginal = parseLangContent(text);
-      toast(describeOriginalUpdate(onApplyNewOriginal(newOriginal)), "success");
+      onApplyNewOriginal(parseLangContent(text), NO_ROWS_IN_CLIPBOARD);
     } catch (error) {
       console.error("Error parsing clipboard original:", error);
       toast("Не вдалося обробити вміст буфера обміну. Переконайтеся, що це коректний JSON або .lang файл.", "error");
@@ -185,12 +190,15 @@ const Sidebar = ({
     <aside
       inert={!open}
       aria-hidden={!open ? "true" : undefined}
-      className={`relative z-10 h-full shrink-0 overflow-hidden bg-base-200/70 backdrop-blur-[14px] transition-[width,min-width] duration-200 ${
+      className={`relative z-10 h-full shrink-0 overflow-hidden transition-[width,min-width] duration-200 ${
+        isOverlay ? "bg-base-200" : "bg-base-200/70 backdrop-blur-[14px]"
+      } ${
         open
           ? "w-[260px] min-w-[260px] border-l border-base-content/15 shadow-[-4px_0_16px_rgba(0,0,0,0.25)]"
           : "w-0 min-w-0"
       }`}
     >
+      {isDraggingFile && <FileDropOverlay>Відпустіть файл, щоб імпортувати переклад</FileDropOverlay>}
       <div className="flex h-full w-[260px] flex-col gap-3 overflow-y-auto px-3 pb-4 pt-3">
         <div className="flex items-center justify-between">
           <div className="text-base font-semibold tracking-tight">Дії</div>
@@ -243,6 +251,16 @@ const Sidebar = ({
           </button>
         )}
 
+        {!keyReady && (
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="p-0 text-left text-xs text-gray-500 underline decoration-dotted transition-colors hover:text-accent-pink"
+          >
+            Додайте ключ API ШІ, щоб перекладати автоматично
+          </button>
+        )}
+
         {keyReady &&
           (running ? (
             <div className="rounded-lg border border-primary/40 bg-base-100 p-3">
@@ -283,6 +301,36 @@ const Sidebar = ({
         <div className={DIVIDER} />
 
         <div className="flex flex-col gap-2">
+          <div className={SECTION_LABEL}>Експорт</div>
+          <button type="button" className={`${EXPORT_BTN} bg-primary/15`} onClick={onExportJson}>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 3v12" />
+              <path d="M7 11l5 5 5-5" />
+              <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+            </svg>
+            Експортувати як JSON
+          </button>
+          <button type="button" className={EXPORT_BTN} onClick={onExportResourcePack}>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+              <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
+              <line x1="12" y1="22.08" x2="12" y2="12" />
+            </svg>
+            Експортувати як ресурспак
+          </button>
+          <button type="button" className={EXPORT_BTN} onClick={onExportClipboard}>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="11" height="11" rx="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            Копіювати JSON до буфера
+          </button>
+          <p className="text-xs leading-snug text-gray-500">Порожні переклади не потрапляють до експорту.</p>
+        </div>
+
+        <div className={DIVIDER} />
+
+        <div className="flex flex-col gap-2">
           <div className={SECTION_LABEL}>Імпорт</div>
           <input type="file" ref={fileInputRef} className="hidden" onChange={handleFileChange} accept=".json,.lang,.zip,.jar" />
           <input type="file" ref={originalFileInputRef} className="hidden" onChange={handleOriginalFileChange} accept=".json,.lang,.jar" />
@@ -292,14 +340,14 @@ const Sidebar = ({
               <path d="M7 8l5-5 5 5" />
               <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
             </svg>
-            Приєднати Lang файл
+            Імпортувати переклад з файлу
           </button>
           <button type="button" className={IMPORT_BTN} onClick={handlePasteLangClipboard} disabled={running}>
             <svg className="shrink-0" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <rect x="9" y="9" width="11" height="11" rx="2" />
               <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
             </svg>
-            Приєднати Lang з буфера
+            Імпортувати переклад з буфера
           </button>
           <div className={DIVIDER} />
           <button
@@ -326,7 +374,7 @@ const Sidebar = ({
               <path d="M21 12a9 9 0 1 1-2.64-6.36" />
               <path d="M21 4v5h-5" />
             </svg>
-            Приєднати та оновити оригінал (з буфера)
+            Оновити оригінал з буфера
           </button>
           <p id="update-original-help" className="text-xs leading-snug text-gray-500">
             Виберіть файл (.json, .lang, .jar) або вставте новий оригінал в буфер. Затвердження зі змінених рядків знімається, видалені лишаються в довіднику.
@@ -362,50 +410,6 @@ const Sidebar = ({
             />
             Позначати імпортовані рядки як затверджені
           </label>
-        </div>
-
-        <div className={DIVIDER} />
-
-        <div className="flex flex-col gap-2">
-          <div className={SECTION_LABEL}>Експорт</div>
-          <button type="button" className={`${EXPORT_BTN} bg-primary/15`} onClick={onExportJson}>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M12 3v12" />
-              <path d="M7 11l5 5 5-5" />
-              <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
-            </svg>
-            Експортувати як JSON
-          </button>
-          <button type="button" className={EXPORT_BTN} onClick={onExportResourcePack}>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
-              <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
-              <line x1="12" y1="22.08" x2="12" y2="12" />
-            </svg>
-            Експортувати як ресурспак
-          </button>
-          <button type="button" className={EXPORT_BTN} onClick={onExportClipboard}>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <rect x="9" y="9" width="11" height="11" rx="2" />
-              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-            </svg>
-            Копіювати JSON до буфера
-          </button>
-        </div>
-
-        {!keyReady && (
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="p-0 text-left text-xs text-gray-500 underline decoration-dotted transition-colors hover:text-accent-pink"
-          >
-            Додайте ключ API ШІ, щоб перекладати автоматично
-          </button>
-        )}
-
-        <div className="flex-1" />
-        <div className="text-[11px] leading-normal text-gray-500">
-          Порожні переклади не потрапляють до експорту.
         </div>
       </div>
     </aside>

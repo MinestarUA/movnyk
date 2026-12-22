@@ -12,6 +12,7 @@ import {
 import { colorOfCode, displayColor } from "../lib/mcFormatting";
 import { getCaseShortcutAction, applyCaseShortcut } from "../lib/caseConversion";
 import FormattedText from "./FormattedText";
+import useCopyToClipboard from "./useCopyToClipboard";
 
 const WORD_AUTOCOMPLETE_CLOSING_KEYS = new Set(["Enter", "Tab", "Escape"]);
 
@@ -93,7 +94,7 @@ const InteractiveOriginal = ({ text, onInsertToken, queryRe, syntax }) => {
               onInsertToken?.(token.value);
             }}
             style={customStyle}
-            className={`inline-flex items-center px-1.5 py-0.2 mx-0.5 rounded text-xs font-mono font-bold border transition-transform hover:scale-105 active:scale-95 cursor-pointer ${badgeStyle}`}
+            className={`inline-flex items-center px-1.5 py-px mx-0.5 rounded text-xs font-mono font-bold border transition-transform hover:scale-105 active:scale-95 cursor-pointer ${badgeStyle}`}
           >
             {token.value}
           </button>
@@ -271,9 +272,9 @@ const TranslationRow = ({
   isSynced = true,
   onSelect,
   onTranslate,
+  onReplace,
   onConfirmToggle,
   onToggleSync,
-  onCopy,
   onDefinition,
   onSuggest,
   onHeight,
@@ -287,6 +288,7 @@ const TranslationRow = ({
   const [copiedKey, setCopiedKey] = useState(false);
   const copiedTimer = useRef(null);
   const copiedKeyTimer = useRef(null);
+  const copyToClipboard = useCopyToClipboard();
   const [wordAutocompleteContext, setWordAutocompleteContext] = useState(null);
   const [activeWordSuggestionIndex, setActiveWordSuggestionIndex] = useState(0);
   const [wordAutocompletePosition, setWordAutocompletePosition] = useState(null);
@@ -420,7 +422,7 @@ const TranslationRow = ({
       const nextValue =
         textarea.value.slice(0, context.start) + insertedWord + textarea.value.slice(context.end);
       const caret = context.start + insertedWord.length;
-      onTranslate(item.originalIndex, nextValue);
+      onReplace(item.originalIndex, nextValue);
       if (cursorPositionRef) {
         cursorPositionRef.current = { key: item.key, start: caret, end: caret };
       }
@@ -432,7 +434,7 @@ const TranslationRow = ({
         currentTextarea.setSelectionRange(caret, caret);
       });
     },
-    [cursorPositionRef, item.key, item.originalIndex, onTranslate]
+    [cursorPositionRef, item.key, item.originalIndex, onReplace]
   );
 
   const handleWordAutocompleteKeyDown = useCallback(
@@ -539,16 +541,16 @@ const TranslationRow = ({
     wordAutocompleteOpen,
   ]);
 
-  const handleCopyClick = () => {
-    onCopy(item.original);
+  const handleCopyClick = async () => {
+    if (!(await copyToClipboard(item.original))) return;
     setCopied(true);
     clearTimeout(copiedTimer.current);
     copiedTimer.current = setTimeout(() => setCopied(false), 1500);
   };
 
-  const handleCopyKey = (e) => {
+  const handleCopyKey = async (e) => {
     e.stopPropagation();
-    navigator.clipboard?.writeText(item.key);
+    if (!(await copyToClipboard(item.key))) return;
     setCopiedKey(true);
     clearTimeout(copiedKeyTimer.current);
     copiedKeyTimer.current = setTimeout(() => setCopiedKey(false), 1500);
@@ -556,7 +558,7 @@ const TranslationRow = ({
 
   const handleToggleSync = (e) => {
     e.stopPropagation();
-    onToggleSync?.(item.original);
+    onToggleSync?.(item);
   };
 
   useEffect(() => () => {
@@ -634,14 +636,14 @@ const TranslationRow = ({
   const handleInsertToken = (tokenValue) => {
     const el = textareaRef.current;
     if (!el) {
-      onTranslate(item.originalIndex, (item.translated || "") + tokenValue);
+      onReplace(item.originalIndex, (item.translated || "") + tokenValue);
       return;
     }
     const start = el.selectionStart ?? el.value.length;
     const end = el.selectionEnd ?? el.value.length;
     const val = el.value || "";
     const next = val.slice(0, start) + tokenValue + val.slice(end);
-    onTranslate(item.originalIndex, next);
+    onReplace(item.originalIndex, next);
     setTimeout(() => {
       el.focus();
       const newPos = start + tokenValue.length;
@@ -670,7 +672,7 @@ const TranslationRow = ({
         end: selectionEnd,
       };
     }
-    onTranslate(item.originalIndex, value);
+    onReplace(item.originalIndex, value);
     requestAnimationFrame(() => {
       if (textareaRef.current) {
         textareaRef.current.focus();
@@ -1060,7 +1062,7 @@ const TranslationRow = ({
                                 e.stopPropagation();
                                 const fixed = issue.fix(item.translated);
                                 if (fixed !== item.translated) {
-                                  onTranslate(item.originalIndex, fixed);
+                                  onReplace(item.originalIndex, fixed);
                                 }
                               }}
                               className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-base-100/70 hover:bg-base-100 hover:scale-105 active:scale-95 transition-all cursor-pointer border border-current/20 shadow-xs"
@@ -1166,7 +1168,7 @@ const TranslationRow = ({
 
           <button
             type="button"
-            className={`btn btn-sm text-xs ${
+            className={`btn btn-sm flex-nowrap whitespace-nowrap text-xs ${
               item.confirmed ? "btn-success" : "btn-primary"
             }`}
             onClick={() => onConfirmToggle(item.key)}
@@ -1296,9 +1298,9 @@ const areRowPropsEqual = (prev, next) =>
   prev.layoutKey === next.layoutKey &&
   prev.onSelect === next.onSelect &&
   prev.onTranslate === next.onTranslate &&
+  prev.onReplace === next.onReplace &&
   prev.onConfirmToggle === next.onConfirmToggle &&
   prev.onToggleSync === next.onToggleSync &&
-  prev.onCopy === next.onCopy &&
   prev.onDefinition === next.onDefinition &&
   prev.onSuggest === next.onSuggest &&
   prev.onHeight === next.onHeight;
