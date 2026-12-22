@@ -4,8 +4,8 @@ const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 // Esc closes the dialog, Tab stays inside it, and closing hands focus back to
-// the button that opened it. The dialog element needs tabIndex={-1} so it can
-// take focus when nothing inside asks for autoFocus.
+// the button that opened it. Focus starts on the element marked
+// data-autofocus or autoFocus, else on the dialog itself, which needs tabIndex={-1}.
 const useModalDialog = (dialogRef, onRequestClose, active = true) => {
   // Read during the first render, before autoFocus moves focus into the dialog.
   const [opener] = useState(() => document.activeElement);
@@ -14,7 +14,8 @@ const useModalDialog = (dialogRef, onRequestClose, active = true) => {
   useEffect(() => {
     if (!active) return;
     const dialog = dialogRef.current;
-    if (dialog && !dialog.contains(document.activeElement)) dialog.focus();
+    if (!dialog || dialog.contains(document.activeElement)) return;
+    (dialog.querySelector("[data-autofocus]") ?? dialog).focus();
   }, [dialogRef, active]);
 
   // Listens on the window so Esc and Tab also work when a click left focus on the page body.

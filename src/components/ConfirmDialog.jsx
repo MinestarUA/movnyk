@@ -16,7 +16,8 @@ const ConfirmDialog = ({
   const messageId = useId();
   useModalDialog(dialogRef, onCancel);
 
-  const confirmBtnClass = tone === "error" ? "btn btn-sm btn-error" : "btn btn-sm btn-primary";
+  const isDestructive = tone === "error";
+  const confirmBtnClass = `btn btn-sm ${isDestructive ? "btn-error" : "btn-primary"}`;
 
   return (
     <div
@@ -45,11 +46,11 @@ const ConfirmDialog = ({
         <p id={messageId} className="text-sm leading-relaxed text-base-content/75">
           {message}
         </p>
-        <div className="mt-6 flex justify-end gap-2">
-          <button type="button" className="btn btn-sm btn-ghost" onClick={onCancel}>
+        <div className="mt-6 flex flex-wrap justify-end gap-2">
+          <button type="button" className="btn btn-sm btn-ghost" onClick={onCancel} data-autofocus={isDestructive || undefined}>
             {cancelLabel}
           </button>
-          <button type="button" className={confirmBtnClass} onClick={onConfirm} autoFocus>
+          <button type="button" className={confirmBtnClass} onClick={onConfirm} data-autofocus={!isDestructive || undefined}>
             {confirmLabel}
           </button>
         </div>
