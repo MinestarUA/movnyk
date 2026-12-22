@@ -56,36 +56,83 @@ const ToastIcon = ({ type }) => {
   );
 };
 
+const DEFAULT_DURATION_MS = { error: 8000, warning: 8000 };
+
+const ToastItem = ({ toast, onRemove }) => {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const remainingRef = useRef(toast.duration);
+  const { id, message, type, action } = toast;
+  const paused = hovered || focused;
+
+  // Hovering or focusing stops the clock; leaving resumes it with the time that was left.
+  useEffect(() => {
+    if (paused) return undefined;
+    const startedAt = performance.now();
+    const timer = setTimeout(() => onRemove(id), remainingRef.current);
+    return () => {
+      clearTimeout(timer);
+      remainingRef.current -= performance.now() - startedAt;
+    };
+  }, [paused, id, onRemove]);
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className={`pointer-events-auto flex max-w-sm cursor-pointer items-start gap-2.5 rounded-xl border px-3.5 py-2.5 shadow-xl backdrop-blur-md animate-slide-in-bottom ${TOAST_STYLE[type] ?? TOAST_STYLE.info}`}
+      onClick={() => onRemove(id)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
+    >
+      <span className="mt-0.5">
+        <ToastIcon type={type} />
+      </span>
+      <span className="min-w-0 flex-1 break-words text-[13px] leading-snug">{message}</span>
+      {action && (
+        <button
+          type="button"
+          className="btn btn-xs btn-ghost border border-base-content/20 text-xs"
+          onClick={(e) => {
+            e.stopPropagation();
+            action.onClick();
+            onRemove(id);
+          }}
+        >
+          {action.label}
+        </button>
+      )}
+      <button
+        type="button"
+        aria-label="Закрити сповіщення"
+        onClick={(e) => {
+          e.stopPropagation();
+          onRemove(id);
+        }}
+        className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-base-content/45 transition-colors hover:bg-base-300 hover:text-base-content"
+      >
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18" />
+        </svg>
+      </button>
+    </div>
+  );
+};
+
 export const ToastProvider = ({ children }) => {
   const [toasts, setToasts] = useState([]);
   const idRef = useRef(0);
-  const timersRef = useRef(new Map());
 
   const remove = useCallback((id) => {
-    const timer = timersRef.current.get(id);
-    if (timer !== undefined) {
-      window.clearTimeout(timer);
-      timersRef.current.delete(id);
-    }
     setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
 
-  useEffect(() => {
-    const timers = timersRef.current;
-    return () => {
-      for (const timer of timers.values()) {
-        window.clearTimeout(timer);
-      }
-      timers.clear();
-    };
-  }, []);
-
   const notify = useCallback(
-    (message, type = "info", duration = 4000, action = null) => {
+    (message, type = "info", duration = DEFAULT_DURATION_MS[type] ?? 4000, action = null) => {
       const id = (idRef.current += 1);
-      setToasts((current) => [...current, { id, message, type, action }]);
-      const timer = window.setTimeout(() => remove(id), duration);
-      timersRef.current.set(id, timer);
+      setToasts((current) => [...current, { id, message, type, duration, action }]);
       return () => remove(id);
     },
     [remove]
@@ -94,46 +141,9 @@ export const ToastProvider = ({ children }) => {
   return (
     <ToastContext.Provider value={notify}>
       {children}
-      <div className="toast toast-end toast-bottom z-[2000] gap-2 whitespace-normal">
+      <div className="toast toast-center toast-bottom pointer-events-none z-[2000] w-max max-w-full items-center gap-2 whitespace-normal">
         {toasts.map((toast) => (
-          <div
-            key={toast.id}
-            role="status"
-            aria-live="polite"
-            className={`flex max-w-sm cursor-pointer items-start gap-2.5 rounded-xl border px-3.5 py-2.5 shadow-xl backdrop-blur-md animate-slide-in-right ${TOAST_STYLE[toast.type] ?? TOAST_STYLE.info}`}
-            onClick={() => remove(toast.id)}
-          >
-            <span className="mt-0.5">
-              <ToastIcon type={toast.type} />
-            </span>
-            <span className="flex-1 text-[13px] leading-snug">{toast.message}</span>
-            {toast.action && (
-              <button
-                type="button"
-                className="btn btn-xs btn-ghost border border-base-content/20 text-xs"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toast.action.onClick();
-                  remove(toast.id);
-                }}
-              >
-                {toast.action.label}
-              </button>
-            )}
-            <button
-              type="button"
-              aria-label="Закрити сповіщення"
-              onClick={(e) => {
-                e.stopPropagation();
-                remove(toast.id);
-              }}
-              className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-base-content/45 transition-colors hover:bg-base-300 hover:text-base-content"
-            >
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
-                <path d="M6 6l12 12M18 6L6 18" />
-              </svg>
-            </button>
-          </div>
+          <ToastItem key={toast.id} toast={toast} onRemove={remove} />
         ))}
       </div>
     </ToastContext.Provider>
