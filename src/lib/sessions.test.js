@@ -100,7 +100,7 @@ describe("sessions", () => {
       expect(ids()).toEqual(["e", "d"]);
     });
 
-    it("returns false and keeps the stored sessions when the current one alone does not fit", () => {
+    it("reports a failed save and keeps the stored sessions when the current one alone does not fit", () => {
       ["a", "b"].forEach((id) => saveSession(session(id)));
       limitSessions(0);
       expect(saveSession(session("c"))).toEqual({ saved: false, dropped: [], outOfSpace: false });
