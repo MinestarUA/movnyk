@@ -111,6 +111,7 @@ const QA_CHIP = {
 };
 
 const MAX_HISTORY = 50;
+const NO_HISTORY = { canUndo: false, canRedo: false };
 
 // Below Tailwind's `lg` the side panels lie over the list instead of beside it.
 const NARROW_SCREEN = "(max-width: 1023px)";
@@ -155,6 +156,16 @@ const mergeChanges = (batch, changes) => {
     batch.set(change.key, existing ? { ...existing, after: change.after } : change);
   }
 };
+
+// What the browser's own undo took back of a pending batch: the way from the
+// rows as they are now to the text they had before it. Null when nothing was.
+const browserUndoneChanges = ({ changes, beforeBrowserUndo }) =>
+  beforeBrowserUndo &&
+  netChanges(
+    new Map(
+      [...beforeBrowserUndo].map(([key, { after }]) => [key, { key, before: changes.get(key).after, after }])
+    )
+  );
 
 const applyHistoryChanges = (rows, changes, side) => {
   const byKey = new Map(changes.map((c) => [c.key, c[side]]));
@@ -299,9 +310,9 @@ const EditorScreen = ({
   // where `key` is the row the edit was made in, null for a bulk change.
   // historyRef avoids stale closures on rapid Ctrl+Z / Ctrl+Y presses.
   const historyRef = useRef({ past: [], future: [] });
-  const [historyMeta, setHistoryMeta] = useState({ canUndo: false, canRedo: false });
+  const [historyMeta, setHistoryMeta] = useState(NO_HISTORY);
   const manualBatchRef = useRef(null);
-  const [hasPendingManualEdit, setHasPendingManualEdit] = useState(false);
+  const [pendingManualMeta, setPendingManualMeta] = useState(NO_HISTORY);
 
   const syncHistoryMeta = useCallback(() => {
     setHistoryMeta({
@@ -325,7 +336,7 @@ const EditorScreen = ({
 
   const clearHistory = useCallback(() => {
     manualBatchRef.current = null;
-    setHasPendingManualEdit(false);
+    setPendingManualMeta(NO_HISTORY);
     historyRef.current = { past: [], future: [] };
     syncHistoryMeta();
   }, [syncHistoryMeta]);
@@ -334,9 +345,15 @@ const EditorScreen = ({
     const batch = manualBatchRef.current;
     if (!batch) return;
     manualBatchRef.current = null;
-    setHasPendingManualEdit(false);
+    setPendingManualMeta(NO_HISTORY);
     pushHistory(netChanges(batch.changes), batch.key);
-  }, [pushHistory]);
+    const undone = browserUndoneChanges(batch);
+    if (undone) {
+      // The batch cleared the redo list when it began, so this is its only entry.
+      historyRef.current = { ...historyRef.current, future: [{ key: batch.key, changes: undone }] };
+      syncHistoryMeta();
+    }
+  }, [pushHistory, syncHistoryMeta]);
 
   const applyDiscreteChange = useCallback(
     (transform, key = null) => {
@@ -663,7 +680,7 @@ const EditorScreen = ({
 
   const redo = useCallback(
     ({ focusField = false } = {}) => {
-      // A pending manual edit has already cleared the redo list.
+      flushManualBatch();
       const { past, future } = historyRef.current;
       if (future.length === 0) return false;
       const [entry] = future;
@@ -675,15 +692,26 @@ const EditorScreen = ({
       showHistoryChange(entry, focusField);
       return true;
     },
-    [syncHistoryMeta, showHistoryChange]
+    [flushManualBatch, syncHistoryMeta, showHistoryChange]
   );
 
   // The browser's own undo is finer than the editor's, so it keeps the typing
   // that is still pending. Programmatic changes flush the batch, so a pending
-  // one always comes from input events.
+  // one always comes from input events. It is lost with the field itself, which
+  // leaves the page when its row is scrolled away.
   const isBrowserUndoActive = (field) => {
     const batch = manualBatchRef.current;
-    return batch?.key === field.dataset.key && field.value !== batch.changes.get(batch.key).before.translated;
+    return batch?.field === field && field.value !== batch.changes.get(batch.key).before.translated;
+  };
+
+  // With the editor's history run out, the browser may still hold steps that no
+  // longer fit the text. They are of use only while a batch is pending, to bring
+  // back text the user deleted by hand.
+  const isBrowserUndoStale = () => {
+    const batch = manualBatchRef.current;
+    if (batch) return Boolean(batch.beforeBrowserUndo);
+    const { past, future } = historyRef.current;
+    return past.length > 0 || future.length > 0;
   };
 
   // Persist progress to this session's slot, debounced so rapid typing does
@@ -824,7 +852,7 @@ const EditorScreen = ({
         if (isUndo || isRedo) {
           if (isTranslationField && isBrowserUndoActive(active)) return;
           const isDone = (isUndo ? undo : redo)({ focusField: true });
-          if (isDone) e.preventDefault();
+          if (isDone || isBrowserUndoStale()) e.preventDefault();
           return;
         }
       }
@@ -999,7 +1027,8 @@ const EditorScreen = ({
 
       // Escape inside a dialog or the project reference drawer belongs to them.
       if (e.key === "Escape") {
-        if (isPanelOverList && panelsRef.current?.contains(active)) {
+        // Only a field outside the panel keeps Escape to itself.
+        if (isPanelOverList && !inDialog && (panelsRef.current?.contains(active) || !inEditable)) {
           // The reference search field clears its query first.
           if (active === referenceInputRef.current && referenceQuery) return;
           e.preventDefault();
@@ -1161,7 +1190,7 @@ const EditorScreen = ({
   // Manual edits optionally drop the confirmed mark and coalesce per active row
   // inside the Undo/Redo history stack.
   const handleTranslationChange = useCallback(
-    (index, newValue) => {
+    (index, newValue, { target: field, inputType }) => {
       const prev = latestTranslationsRef.current;
       const target = prev[index];
       if (!target) return;
@@ -1178,14 +1207,22 @@ const EditorScreen = ({
       setTranslations(next);
 
       if (!manualBatchRef.current) {
-        manualBatchRef.current = { key: target.key, changes: new Map() };
+        manualBatchRef.current = { key: target.key, field, changes: new Map(), beforeBrowserUndo: null };
         // Redoing over a new edit would bring back text it was not based on.
         historyRef.current = { ...historyRef.current, future: [] };
         syncHistoryMeta();
       }
-      const batchChanges = manualBatchRef.current.changes;
-      mergeChanges(batchChanges, changes);
-      setHasPendingManualEdit(netChanges(batchChanges) !== null);
+      const batch = manualBatchRef.current;
+      if (inputType === "historyUndo") {
+        batch.beforeBrowserUndo ??= new Map(batch.changes);
+      } else if (inputType !== "historyRedo") {
+        batch.beforeBrowserUndo = null;
+      }
+      mergeChanges(batch.changes, changes);
+      setPendingManualMeta({
+        canUndo: netChanges(batch.changes) !== null,
+        canRedo: Boolean(browserUndoneChanges(batch)),
+      });
     },
     [settings.unconfirmOnEdit, settings.syncIdenticalTranslations, flushManualBatch, syncHistoryMeta]
   );
@@ -1305,8 +1342,8 @@ const EditorScreen = ({
   );
 
   const replaceOptions = useMemo(
-    () => ({ regex: regexMode, caseSensitive, wholeWord, preserveCase }),
-    [regexMode, caseSensitive, wholeWord, preserveCase]
+    () => ({ regex: regexMode, caseSensitive, wholeWord, preserveCase, syntax: wordSyntax }),
+    [regexMode, caseSensitive, wholeWord, preserveCase, wordSyntax]
   );
 
   const syncIdenticalTranslations = settings.syncIdenticalTranslations !== false;
@@ -1700,9 +1737,12 @@ const EditorScreen = ({
         toast(error.message || "Не вдалося виконати автопереклад.", "error");
       }
     } finally {
-      // A row corrected during the run keeps the correction when the run is undone.
-      const latestText = new Map(latestTranslationsRef.current.map((t) => [t.key, t.translated]));
-      const kept = [...runChanges.values()].filter(({ key, after }) => latestText.get(key) === after.translated);
+      // A row corrected or approved during the run stays as it is when the run is undone or redone.
+      const latestRows = new Map(latestTranslationsRef.current.map((t) => [t.key, t]));
+      const kept = [...runChanges.values()].filter(({ key, after }) => {
+        const row = latestRows.get(key);
+        return row?.translated === after.translated && row.confirmed === after.confirmed;
+      });
       if (kept.length > 0) {
         flushManualBatch();
         pushHistory(kept);
@@ -1780,8 +1820,8 @@ const EditorScreen = ({
     ]
   );
 
-  const canUndo = hasPendingManualEdit || historyMeta.canUndo;
-  const canRedo = historyMeta.canRedo;
+  const canUndo = pendingManualMeta.canUndo || historyMeta.canUndo;
+  const canRedo = pendingManualMeta.canRedo || historyMeta.canRedo;
 
   const scopeChips = [
     { id: "all", label: "Усе" },

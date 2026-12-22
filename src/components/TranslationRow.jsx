@@ -945,7 +945,7 @@ const TranslationRow = ({
                   }
                   onKeyDown={handleTextareaKeyDown}
                   onChange={(e) => {
-                    onTranslate(item.originalIndex, e.target.value);
+                    onTranslate(item.originalIndex, e.target.value, e.nativeEvent);
                     if (cursorPositionRef) {
                       cursorPositionRef.current = {
                         key: item.key,
