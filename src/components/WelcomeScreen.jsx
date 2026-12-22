@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { isTranslatable } from "../lib/translations";
+import { MAX_SESSIONS } from "../lib/sessions";
 import ConfirmDialog from "./ConfirmDialog";
+import FileDropOverlay from "./FileDropOverlay";
+import useFileDrop from "./useFileDrop";
 
-const SUPPORTED_FORMATS = [".jar", ".json", "Patchouli", "GuideME"];
+const SUPPORTED_FORMATS = [".jar", ".json", ".lang", "Patchouli", "GuideME"];
 
 const WelcomeScreen = ({ onFileDrop, onPasteClipboard, sessions, onResume, onDeleteSession }) => {
-  const [isDragging, setIsDragging] = useState(false);
   const [pendingDelete, setPendingDelete] = useState(null); // { session, index }
+  const isDragging = useFileDrop(onFileDrop, pendingDelete === null);
   const hasSessions = sessions.length > 0;
   const fileInputRef = useRef(null);
-  const dragDepthRef = useRef(0);
 
   const pickerButtonRef = useRef(null);
   const continueButtonRefs = useRef([]);
@@ -32,31 +34,6 @@ const WelcomeScreen = ({ onFileDrop, onPasteClipboard, sessions, onResume, onDel
     setPendingDelete(null);
   };
 
-  const handleWindowDragEnter = (e) => {
-    e.preventDefault();
-    dragDepthRef.current += 1;
-    setIsDragging(true);
-  };
-
-  const handleWindowDragOver = (e) => {
-    e.preventDefault();
-  };
-
-  const handleWindowDragLeave = (e) => {
-    e.preventDefault();
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) setIsDragging(false);
-  };
-
-  const handleWindowDrop = (e) => {
-    e.preventDefault();
-    dragDepthRef.current = 0;
-    setIsDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      onFileDrop(e.dataTransfer.files[0]);
-    }
-  };
-
   const openFilePicker = () => fileInputRef.current?.click();
 
   const handleFileChange = (e) => {
@@ -69,10 +46,6 @@ const WelcomeScreen = ({ onFileDrop, onPasteClipboard, sessions, onResume, onDel
   return (
     <div
       className="relative flex min-h-screen items-center justify-center overflow-hidden p-6 sm:p-8 font-sans text-base-content text-center"
-      onDragEnter={handleWindowDragEnter}
-      onDragOver={handleWindowDragOver}
-      onDragLeave={handleWindowDragLeave}
-      onDrop={handleWindowDrop}
     >
       {/* Subtle ambient glow behind the brand header */}
       <div
@@ -81,23 +54,7 @@ const WelcomeScreen = ({ onFileDrop, onPasteClipboard, sessions, onResume, onDel
         style={{ background: "radial-gradient(circle, var(--accent-pink), var(--accent-purple) 60%, transparent)" }}
       />
 
-      {/* Full-window drop overlay */}
-      {isDragging && (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none fixed inset-4 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-accent-pink bg-base-100/85 backdrop-blur-sm animate-fade-in"
-        >
-          <div className="flex flex-col items-center gap-3">
-            <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-primary/15 text-accent-pink">
-              <svg className="h-8 w-8" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M12 16.5V9m0 0L8.25 12.75M12 9l3.75 3.75" />
-                <path strokeLinecap="round" strokeLinejoin="round" d="M3 15.75V18a2.25 2.25 0 002.25 2.25h13.5A2.25 2.25 0 0021 18v-2.25" />
-              </svg>
-            </div>
-            <p className="text-xl font-semibold text-base-content">Відпустіть файл .jar або .json</p>
-          </div>
-        </div>
-      )}
+      {isDragging && <FileDropOverlay>Відпустіть файл .jar, .json або .lang</FileDropOverlay>}
 
       <div className="w-full max-w-[780px]">
         <header className="mb-9 animate-slide-in-top">
@@ -127,6 +84,11 @@ const WelcomeScreen = ({ onFileDrop, onPasteClipboard, sessions, onResume, onDel
               </h2>
               <span className="text-xs tabular-nums text-base-content/40">{sessions.length}</span>
             </div>
+            {sessions.length >= MAX_SESSIONS && (
+              <p className="-mt-1 mb-3 text-xs text-base-content/50">
+                Зберігаються лише {MAX_SESSIONS} останніх сесій
+              </p>
+            )}
             <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
               {sessions.map((session, index) => {
                 const translatableTotal = session.translations.filter(isTranslatable).length;
@@ -136,7 +98,7 @@ const WelcomeScreen = ({ onFileDrop, onPasteClipboard, sessions, onResume, onDel
                 return (
                   <li
                     key={session.id}
-                    className="group flex items-center justify-between gap-4 rounded-box border border-base-content/12 bg-base-200/90 p-4 transition-all duration-150 hover:border-primary/40 hover:bg-base-200"
+                    className="group flex items-center justify-between gap-4 rounded-box border border-base-content/10 bg-base-200/90 p-4 transition-all duration-150 hover:border-primary/40 hover:bg-base-200"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
@@ -214,7 +176,7 @@ const WelcomeScreen = ({ onFileDrop, onPasteClipboard, sessions, onResume, onDel
           ref={pickerButtonRef}
           type="button"
           onClick={openFilePicker}
-          aria-label="Завантажити файл .jar або .json"
+          aria-label="Завантажити файл .jar, .json або .lang"
           className={`group block w-full cursor-pointer rounded-box border-2 border-dashed ${
             hasSessions ? "py-9" : "py-16"
           } px-8 transition-all duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-pink ${
@@ -243,7 +205,7 @@ const WelcomeScreen = ({ onFileDrop, onPasteClipboard, sessions, onResume, onDel
             </svg>
           </div>
           <p className="m-0 text-lg font-semibold text-base-content/90">
-            {isDragging ? "Відпустіть файл тут" : "Перетягніть сюди файл .jar або .json"}
+            {isDragging ? "Відпустіть файл тут" : "Перетягніть сюди файл .jar, .json або .lang"}
           </p>
           <p className="m-0 mt-1.5 text-sm text-base-content/55">
             або натисніть, щоб обрати файл з комп’ютера
@@ -253,7 +215,7 @@ const WelcomeScreen = ({ onFileDrop, onPasteClipboard, sessions, onResume, onDel
         <input
           ref={fileInputRef}
           type="file"
-          accept=".jar,.json"
+          accept=".jar,.json,.lang"
           className="hidden"
           onChange={handleFileChange}
         />

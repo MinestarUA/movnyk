@@ -6,13 +6,16 @@ import ExportPackModal from "./components/ExportPackModal";
 import WelcomeScreen from "./components/WelcomeScreen";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { useToast } from "./components/Toast";
+import useCopyToClipboard from "./components/useCopyToClipboard";
+import { useFileDropGuard } from "./components/useFileDrop";
 import { deleteSession, loadSessions, newSessionId } from "./lib/sessions";
 import { describeOriginalUpdate } from "./lib/originalUpdate";
 import { openSessionRows } from "./lib/openSession";
 import { createTranslationObject } from "./lib/exporting";
 import { readJar } from "./lib/jar";
-import { mergeLangFile } from "./lib/importing";
+import { mergeLangFile, NO_ROWS_IN_CLIPBOARD, NO_ROWS_IN_FILE, parseLangContent, parseLangJson } from "./lib/importing";
 import { translationsFromArchive } from "./lib/translationArchive";
+import { isTranslatable } from "./lib/translations";
 import { loadBookSources, pruneBookSources, saveBookSources } from "./lib/bookSources";
 import {
   bookSourcesWarning,
@@ -37,6 +40,8 @@ const App = () => {
   const [initialTranslations, setInitialTranslations] = useState(null);
   const [initialRemovedRows, setInitialRemovedRows] = useState([]);
   const toast = useToast();
+  const copyToClipboard = useCopyToClipboard();
+  useFileDropGuard();
 
   useEffect(() => {
     pruneBookSources(loadSessions().map(({ id }) => id));
@@ -50,6 +55,7 @@ const App = () => {
     name,
     {
       resumable = true,
+      noRowsMessage = NO_ROWS_IN_FILE,
       mcVersion = null,
       books = [],
       bookFiles = null,
@@ -74,6 +80,10 @@ const App = () => {
       bookJson,
       guideUnits,
     });
+    if (!next.some(isTranslatable)) {
+      toast(noRowsMessage, "warning");
+      return;
+    }
     // A version inferred from the jar wins over the remembered one.
     const pack = {
       ...defaultPack(name, Object.keys(content)),
@@ -185,20 +195,24 @@ const App = () => {
   const handleFileDrop = async (file) => {
     if (!file) return;
 
-    if (file.name.endsWith(".json")) {
-      const reader = new FileReader();
-      reader.onload = async (e) => {
-        try {
-          const content = JSON.parse(e.target.result);
-          await openEditor(content, file.name);
-        } catch (error) {
-          console.error("Error parsing JSON file:", error);
-          toast("Не вдалося обробити файл JSON. Переконайтеся, що це коректний lang-файл.", "error");
-        }
-      };
-      reader.onerror = () => toast("Не вдалося прочитати файл.", "error");
-      reader.readAsText(file);
-    } else if (file.name.endsWith(".jar")) {
+    const extension = file.name.match(/\.(json|lang|jar)$/i)?.[1].toLowerCase();
+    if (extension === "json" || extension === "lang") {
+      let text;
+      try {
+        text = await file.text();
+      } catch (error) {
+        console.error("Error reading file:", error);
+        toast("Не вдалося прочитати файл.", "error");
+        return;
+      }
+      try {
+        const parse = extension === "json" ? parseLangJson : parseLangContent;
+        await openEditor(text.trim() ? parse(text) : {}, file.name);
+      } catch (error) {
+        console.error("Error parsing lang file:", error);
+        toast("Не вдалося обробити файл. Переконайтеся, що це коректний lang-файл .json або .lang.", "error");
+      }
+    } else if (extension === "jar") {
       try {
         const {
           langFiles: foundFiles,
@@ -245,7 +259,7 @@ const App = () => {
         toast("Не вдалося прочитати файл .jar. Можливо, він пошкоджений.", "error");
       }
     } else {
-      toast("Непідтримуваний тип файлу. Перетягніть файл .jar або .json.", "warning");
+      toast("Непідтримуваний тип файлу. Перетягніть файл .jar, .json або .lang.", "warning");
     }
   };
 
@@ -286,13 +300,7 @@ const App = () => {
       return;
     }
     const jsonString = JSON.stringify(translationObject, null, 2);
-    try {
-      await navigator.clipboard.writeText(jsonString);
-      toast("JSON скопійовано до буфера обміну.", "success");
-    } catch (error) {
-      console.error("Clipboard write failed:", error);
-      toast("Не вдалося скопіювати до буфера обміну.", "error");
-    }
+    if (await copyToClipboard(jsonString)) toast("JSON скопійовано до буфера обміну.", "success");
   };
 
   const handlePasteClipboard = async () => {
@@ -309,15 +317,13 @@ const App = () => {
       return;
     }
     try {
-      const content = JSON.parse(text);
-      if (typeof content !== "object" || content === null || Array.isArray(content)) {
-        toast("Вміст буфера обміну не є коректним lang-файлом JSON.", "error");
-        return;
-      }
-      await openEditor(content, CLIPBOARD_SESSION_NAME, { resumable: false });
+      await openEditor(parseLangJson(text), CLIPBOARD_SESSION_NAME, {
+        resumable: false,
+        noRowsMessage: NO_ROWS_IN_CLIPBOARD,
+      });
     } catch (error) {
       console.error("Error parsing clipboard JSON:", error);
-      toast("Не вдалося обробити вміст буфера обміну. Переконайтеся, що це коректний JSON.", "error");
+      toast("Не вдалося обробити вміст буфера обміну. Переконайтеся, що це коректний lang-файл JSON.", "error");
     }
   };
 
